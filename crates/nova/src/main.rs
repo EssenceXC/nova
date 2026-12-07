@@ -53,6 +53,12 @@ struct BuildFlags {
     /// Treat a package as installed (e.g. provided by the host during bootstrap)
     #[arg(long = "assume-installed", value_name = "PKG")]
     assume_installed: Vec<String>,
+    /// Install from repositories with trust = "unsigned" without asking
+    #[arg(long)]
+    allow_unsigned: bool,
+    /// Apply even if an upgrade drops a SONAME that installed packages need
+    #[arg(long)]
+    break_sonames: bool,
 }
 
 #[derive(Subcommand)]
@@ -123,12 +129,56 @@ enum Command {
         #[arg(long)]
         rollback: bool,
     },
+    /// Fetch all configured repositories and verify their signatures
+    Sync,
+    /// Exclude packages from upgrades
+    Pin { packages: Vec<String> },
+    /// Include pinned packages in upgrades again
+    Unpin { packages: Vec<String> },
+    /// Change the install reason
+    Mark {
+        packages: Vec<String>,
+        #[arg(long, conflicts_with = "asdeps", required_unless_present = "asdeps")]
+        explicit: bool,
+        #[arg(long)]
+        asdeps: bool,
+    },
+    /// Remove dependency packages that nothing needs anymore
+    Autoremove {
+        /// Also remove build-only dependencies
+        #[arg(long)]
+        build_deps: bool,
+    },
+    /// Package and source cache
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
+    /// Find unresolved shared libraries of installed packages
+    CheckLibs,
+    /// Handle .novanew/.novasave files
+    ConfigDiff,
+    /// Sanity checks
+    Doctor,
     /// Lint recipes: recipe.toml files, recipe directories or whole repositories
     Lint {
         paths: Vec<PathBuf>,
         /// Treat warnings as errors
         #[arg(long)]
         strict: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// Prune old packages (keeps installed + cache.keep_versions)
+    Clean {
+        /// Also clear the source cache
+        #[arg(long)]
+        sources: bool,
+        /// Remove every package that is not installed
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -147,6 +197,31 @@ fn confirm(ctx: &Ctx, question: &str) -> Result<bool> {
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line)?;
     Ok(matches!(line.trim(), "" | "y" | "Y" | "yes"))
+}
+
+/// Confirmation that `--yes` does not answer (security-relevant), default no.
+fn confirm_explicit(question: &str) -> Result<bool> {
+    print!(":: {question} [y/N] ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
+fn print_problems(recipes: &Recipes) {
+    for p in &recipes.problems {
+        println!("warning: recipe unavailable: {p}");
+    }
+}
+
+/// Packages from unsigned repositories need an explicit yes.
+fn check_unsigned(items: &[PlanItem<'_>], flags: &BuildFlags) -> Result<bool> {
+    let unsigned: Vec<String> = items.iter().filter(|i| i.found.source.unsigned).map(|i| format!("{} ({})", i.name, i.found.source.name)).collect();
+    if unsigned.is_empty() || flags.allow_unsigned {
+        return Ok(true);
+    }
+    println!("warning: from UNSIGNED repositories: {}", unsigned.join(", "));
+    confirm_explicit("Install packages whose recipes are not signature-verified?")
 }
 
 fn installed(cfg: &Config) -> Result<Vec<Installed>> {
@@ -212,11 +287,42 @@ fn build_and_apply(ctx: &Ctx, items: Vec<PlanItem<'_>>, flags: &BuildFlags, comm
     let mut applied_any = false;
     let mut out = io::stdout();
 
+    let plan_names: HashSet<String> = items.iter().map(|i| i.name.clone()).collect();
+    let all_installed = installed(cfg)?;
+    let guard = |ops: &[Op]| -> Result<()> {
+        if flags.break_sonames {
+            return Ok(());
+        }
+        let mut problems = Vec::new();
+        for op in ops {
+            let Op::Install { file, .. } = op else { continue };
+            let new = archive::read_meta(file)?.manifest;
+            let Some(old) = all_installed.iter().find(|i| i.name() == new.package.name) else { continue };
+            for (soname, users) in nova_core::maint::soname_breakage(&old.manifest, &new, &all_installed, &plan_names) {
+                problems.push(format!("{} drops {soname}, needed by {}", new.package.name, users.join(", ")));
+            }
+        }
+        if problems.is_empty() {
+            return Ok(());
+        }
+        Err(nova_core::Failure::Resolve(format!(
+            "SONAME change would break installed packages:\n  {}\nhint: include them in the same command (`nova install --rebuild <pkg>...`), or pass --break-sonames and rebuild them afterwards",
+            problems.join("\n  ")
+        ))
+        .into())
+    };
+
     for it in &items {
         let needs_pending = it.build_deps.iter().any(|d| {
             d.parse::<nova_recipe::Dependency>().is_ok_and(|d| pending_names.contains(&d.name))
         });
         if needs_pending {
+            if let Err(e) = guard(&pending) {
+                if !applied_any {
+                    tx.fail()?;
+                }
+                return Err(e);
+            }
             tx.apply(std::mem::take(&mut pending))?;
             pending_names.clear();
             applied_any = true;
@@ -246,6 +352,14 @@ fn build_and_apply(ctx: &Ctx, items: Vec<PlanItem<'_>>, flags: &BuildFlags, comm
                 return Err(e.context("nothing was changed on the system"));
             }
         }
+    }
+    if let Err(e) = guard(&pending) {
+        if applied_any {
+            let _ = tx.finish();
+        } else {
+            tx.fail()?;
+        }
+        return Err(e.context("nothing of this batch was installed; built packages stay in the cache"));
     }
     tx.apply(pending)?;
     tx.finish()?;
@@ -283,6 +397,7 @@ fn cmd_install(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags, asdeps: bool
     }
 
     let recipes = Recipes::load(cfg)?;
+    print_problems(&recipes);
     let inst = installed(cfg)?;
     let planner = Planner {
         cfg,
@@ -302,7 +417,7 @@ fn cmd_install(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags, asdeps: bool
     }
     println!(":: Packages ({}):", items.len());
     print_plan(&items);
-    if ctx.dry_run || !confirm(ctx, "Proceed?")? {
+    if ctx.dry_run || !confirm(ctx, "Proceed?")? || !check_unsigned(&items, &flags)? {
         return Ok(());
     }
     build_and_apply(ctx, items, &flags, &format!("nova install {}", names.join(" ")), &overwrite)
@@ -310,7 +425,18 @@ fn cmd_install(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags, asdeps: bool
 
 fn cmd_upgrade(ctx: &Ctx, flags: BuildFlags, exclude: Vec<String>) -> Result<()> {
     let cfg = &ctx.cfg;
+    let mut stale = Vec::new();
+    for r in &cfg.nova.repo {
+        if let Some(w) = nova_core::repo::is_stale(cfg, r) {
+            println!("warning: {w}");
+            stale.push(r.name.clone());
+        }
+    }
+    if !stale.is_empty() && !ctx.dry_run && !confirm_explicit("Upgrade from a possibly frozen repository anyway?")? {
+        return Ok(());
+    }
     let recipes = Recipes::load(cfg)?;
+    print_problems(&recipes);
     let inst = installed(cfg)?;
     let mut planner = Planner {
         cfg,
@@ -330,7 +456,7 @@ fn cmd_upgrade(ctx: &Ctx, flags: BuildFlags, exclude: Vec<String>) -> Result<()>
     let (items, _) = planner.plan(&names, Reason::Dependency)?;
     println!(":: Packages ({}):", items.len());
     print_plan(&items);
-    if ctx.dry_run || !confirm(ctx, "Proceed?")? {
+    if ctx.dry_run || !confirm(ctx, "Proceed?")? || !check_unsigned(&items, &flags)? {
         return Ok(());
     }
     build_and_apply(ctx, items, &flags, "nova upgrade", &[])
@@ -572,6 +698,123 @@ fn cmd_history(cfg: &Config, txid: Option<u64>) -> Result<()> {
     Ok(())
 }
 
+fn cmd_sync(cfg: &Config) -> Result<()> {
+    let _lock = tx::Lock::acquire(cfg, true)?;
+    if cfg.nova.repo.is_empty() {
+        println!(":: no [[repo]] configured");
+    }
+    let mut failed = None;
+    for r in &cfg.nova.repo {
+        if let Err(e) = nova_core::repo::sync_repo(cfg, r, &mut io::stdout()) {
+            eprintln!("error: {}: {e:#}", r.name);
+            failed = Some(e);
+        }
+    }
+    let recipes = Recipes::load(cfg)?;
+    print_problems(&recipes);
+    let n: usize = recipes.sources.iter().map(|s| s.index.recipes.len()).sum();
+    println!(":: {n} recipes available from {} source(s)", recipes.sources.len());
+    match failed {
+        Some(e) => Err(e.context("some repositories were not updated; their previous verified state is kept")),
+        None => Ok(()),
+    }
+}
+
+/// Rewrite the DB state of installed packages.
+fn update_state(cfg: &Config, packages: &[String], f: impl Fn(&mut Installed)) -> Result<()> {
+    let _lock = tx::Lock::acquire(cfg, true)?;
+    let db = Db::new(&cfg.paths.db);
+    for p in packages {
+        let mut i = db.get(p)?.with_context(|| format!("{p} is not installed"))?;
+        f(&mut i);
+        db.write(&i)?;
+        println!(":: {} {}: reason {:?}, pinned {}", i.name(), i.manifest.full_version(), i.state.reason, i.state.pinned);
+    }
+    Ok(())
+}
+
+fn cmd_autoremove(ctx: &Ctx, build_deps: bool) -> Result<()> {
+    let cfg = &ctx.cfg;
+    let inst = installed(cfg)?;
+    let orphans = nova_core::maint::orphans(&inst, build_deps);
+    if orphans.is_empty() {
+        println!(":: nothing to remove");
+        return Ok(());
+    }
+    println!(":: Remove ({}):", orphans.len());
+    for i in &orphans {
+        println!("   remove  {} {} ({:?})", i.name(), i.manifest.full_version(), i.state.reason);
+    }
+    if ctx.dry_run || !confirm(ctx, "Proceed?")? {
+        return Ok(());
+    }
+    let mut out = io::stdout();
+    let mut tx = Tx::begin(cfg, "nova autoremove", &mut out)?;
+    tx.apply(orphans.iter().map(|i| Op::Remove { key: i.key.clone(), nosave: false }).collect())?;
+    tx.finish()?;
+    Ok(())
+}
+
+fn cmd_check_libs(cfg: &Config) -> Result<bool> {
+    let missing = nova_core::maint::check_libs(&cfg.paths.root, &installed(cfg)?)?;
+    for m in &missing {
+        println!("{}: /{}: {} not found", m.package, m.file, m.needed);
+    }
+    println!(":: {} unresolved librar{}", missing.len(), if missing.len() == 1 { "y" } else { "ies" });
+    Ok(missing.is_empty())
+}
+
+fn cmd_config_diff(ctx: &Ctx) -> Result<()> {
+    let files = nova_core::maint::pending_configs(&ctx.cfg.paths.root);
+    if files.is_empty() {
+        println!(":: no .novanew/.novasave files");
+        return Ok(());
+    }
+    let interactive = !ctx.yes && std::io::IsTerminal::is_terminal(&io::stdin());
+    for f in files {
+        let current = f.with_extension("");
+        let is_new = f.extension().is_some_and(|x| x == "novanew");
+        println!(":: {}", f.display());
+        if !interactive {
+            continue;
+        }
+        loop {
+            if is_new {
+                print!("   [d]iff, [k]eep current, use [n]ew, [s]kip? ");
+            } else {
+                print!("   [d]iff with current, [r]estore, [x] delete, [s]kip? ");
+            }
+            io::stdout().flush()?;
+            let mut a = String::new();
+            io::stdin().lock().read_line(&mut a)?;
+            match (a.trim(), is_new) {
+                ("d", _) => {
+                    let _ = std::process::Command::new("diff").arg("-u").arg(&current).arg(&f).status();
+                }
+                ("k", true) | ("x", false) => {
+                    std::fs::remove_file(&f)?;
+                    break;
+                }
+                ("n", true) | ("r", false) => {
+                    std::fs::rename(&f, &current)?;
+                    break;
+                }
+                ("s", _) | ("", _) => break,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_doctor(cfg: &Config) -> Result<bool> {
+    let findings = nova_core::maint::doctor(cfg);
+    for f in &findings {
+        println!("{} {:<16} {}", if f.ok { "ok  " } else { "FAIL" }, f.check, f.detail);
+    }
+    Ok(findings.iter().all(|f| f.ok))
+}
+
 fn lint_path(path: &Path) -> Result<Vec<Diagnostic>> {
     let recipe_file = if path.is_dir() { path.join("recipe.toml") } else { path.to_path_buf() };
     if recipe_file.is_file() {
@@ -642,6 +885,21 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Recover { rollback } => {
             tx::recover(cfg, rollback, &mut io::stdout())?;
         }
+        Command::Sync => cmd_sync(cfg)?,
+        Command::Pin { packages } => update_state(cfg, &packages, |i| i.state.pinned = true)?,
+        Command::Unpin { packages } => update_state(cfg, &packages, |i| i.state.pinned = false)?,
+        Command::Mark { packages, explicit, .. } => {
+            let r = if explicit { Reason::Explicit } else { Reason::Dependency };
+            update_state(cfg, &packages, |i| i.state.reason = r)?
+        }
+        Command::Autoremove { build_deps } => cmd_autoremove(&ctx, build_deps)?,
+        Command::Cache { command: CacheCommand::Clean { sources, all } } => {
+            let (n, bytes) = tx::clean_cache(cfg, all, sources)?;
+            println!(":: removed {n} file(s), {:.1} MiB", bytes as f64 / 1048576.0);
+        }
+        Command::CheckLibs => return cmd_check_libs(cfg),
+        Command::ConfigDiff => cmd_config_diff(&ctx)?,
+        Command::Doctor => return cmd_doctor(cfg),
         Command::Lint { .. } => unreachable!(),
     }
     Ok(true)

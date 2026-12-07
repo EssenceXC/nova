@@ -985,3 +985,53 @@ mod tests {
         assert_eq!(JournalRecord::parse(&l).unwrap(), r);
     }
 }
+
+/// `nova cache clean`: prune (default), or remove every package that is not
+/// installed (`all`), and optionally the whole source cache. Returns
+/// (files removed, bytes freed).
+pub fn clean_cache(cfg: &Config, all: bool, sources: bool) -> Result<(usize, u64)> {
+    let _lock = Lock::acquire(cfg, true)?;
+    let mut count = 0;
+    let mut bytes = 0;
+    let remove = |p: &Path, count: &mut usize, bytes: &mut u64| {
+        if let Ok(m) = fs::symlink_metadata(p) {
+            if fs::remove_file(p).is_ok() {
+                *count += 1;
+                *bytes += m.len();
+            }
+        }
+    };
+    if all {
+        let installed: HashSet<String> = Db::new(&cfg.paths.db).load_all()?.iter().map(|i| i.manifest.file_name()).collect();
+        if let Ok(rd) = fs::read_dir(&cfg.paths.pkg_cache) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".nova") && !installed.contains(&name) {
+                    remove(&e.path(), &mut count, &mut bytes);
+                }
+            }
+        }
+    } else {
+        let before: Vec<PathBuf> = fs::read_dir(&cfg.paths.pkg_cache).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        let sizes: HashMap<PathBuf, u64> = before.iter().filter_map(|p| Some((p.clone(), fs::metadata(p).ok()?.len()))).collect();
+        prune_cache(cfg)?;
+        for p in before {
+            if !p.exists() {
+                count += 1;
+                bytes += sizes.get(&p).copied().unwrap_or(0);
+            }
+        }
+    }
+    if sources {
+        if let Ok(rd) = fs::read_dir(&cfg.paths.sources) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    let _ = util::remove_dir_all_if_exists(&e.path());
+                } else {
+                    remove(&e.path(), &mut count, &mut bytes);
+                }
+            }
+        }
+    }
+    Ok((count, bytes))
+}

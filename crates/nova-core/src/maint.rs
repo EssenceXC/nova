@@ -1,0 +1,281 @@
+//! Maintenance queries: orphans, broken shared libraries, SONAME breakage,
+//! leftover config files, health checks.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use nova_recipe::Dependency;
+
+use crate::config::Config;
+use crate::db::{Installed, Reason};
+use crate::manifest::{FileType, Manifest};
+use crate::util::join_under;
+
+/// Packages installed as dependencies (or build deps with `build_deps`) that
+/// nothing explicit needs anymore.
+pub fn orphans(installed: &[Installed], build_deps: bool) -> Vec<&Installed> {
+    let by_name = |n: &str| -> Vec<&Installed> {
+        installed
+            .iter()
+            .filter(|i| i.name() == n || i.manifest.package.provides.iter().any(|p| p == n))
+            .collect()
+    };
+    let mut needed: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&Installed> = installed
+        .iter()
+        .filter(|i| i.state.reason == Reason::Explicit || (!build_deps && i.state.reason == Reason::Build))
+        .collect();
+    while let Some(i) = stack.pop() {
+        if !needed.insert(&i.key) {
+            continue;
+        }
+        for d in &i.manifest.dependencies.runtime {
+            let Ok(d) = d.parse::<Dependency>() else { continue };
+            stack.extend(by_name(&d.name));
+        }
+    }
+    installed.iter().filter(|i| !needed.contains(i.key.as_str())).collect()
+}
+
+fn ld_so_conf_dirs(root: &Path, file: &Path, out: &mut Vec<String>, depth: u32) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(file) else { return };
+    for line in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()) {
+        if let Some(pat) = line.strip_prefix("include ") {
+            let pat = pat.trim();
+            let full = if pat.starts_with('/') {
+                format!("{}{pat}", root.display())
+            } else {
+                format!("{}/{pat}", file.parent().unwrap_or(root).display())
+            };
+            for p in glob::glob(&full).into_iter().flatten().flatten() {
+                ld_so_conf_dirs(root, &p, out, depth + 1);
+            }
+        } else {
+            out.push(line.trim_start_matches('/').to_owned());
+        }
+    }
+}
+
+/// A `DT_NEEDED` entry that cannot be resolved inside the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingLib {
+    pub package: String,
+    pub file: String,
+    pub needed: String,
+}
+
+/// Scan every ELF file owned by a package for unresolved libraries.
+pub fn check_libs(root: &Path, installed: &[Installed]) -> Result<Vec<MissingLib>> {
+    let mut extra = Vec::new();
+    ld_so_conf_dirs(root, &root.join("etc/ld.so.conf"), &mut extra, 0);
+    let mut out = Vec::new();
+    for i in installed {
+        for f in i.files.iter().filter(|f| f.is_regular()) {
+            let p = join_under(root, &f.path)?;
+            let Ok(bytes) = fs::read(&p) else { continue };
+            if !bytes.starts_with(b"\x7fELF") {
+                continue;
+            }
+            let Ok(elf) = goblin::elf::Elf::parse(&bytes) else { continue };
+            if elf.libraries.is_empty() {
+                continue;
+            }
+            let origin = f.path.rsplit_once('/').map_or("", |(d, _)| d);
+            let mut dirs: Vec<String> = Vec::new();
+            for rp in elf.runpaths.iter().chain(elf.rpaths.iter()) {
+                for d in rp.split(':') {
+                    dirs.push(d.replace("$ORIGIN", &format!("/{origin}")).replace("${ORIGIN}", &format!("/{origin}")).trim_start_matches('/').to_owned());
+                }
+            }
+            if elf.is_64 {
+                dirs.extend(["usr/lib", "usr/lib64", "lib", "lib64"].map(String::from));
+            } else {
+                dirs.extend(["usr/lib32", "lib32"].map(String::from));
+            }
+            dirs.extend(extra.iter().cloned());
+            for lib in &elf.libraries {
+                let found = if lib.contains('/') {
+                    join_under(root, lib).is_ok_and(|p| p.exists())
+                } else {
+                    dirs.iter().any(|d| root.join(d).join(lib).exists())
+                };
+                if !found {
+                    out.push(MissingLib { package: i.name().to_owned(), file: f.path.clone(), needed: (*lib).to_owned() });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// SONAMEs dropped by replacing `old` with `new`, and the installed packages
+/// (other than those in `replacing`) that still need them.
+pub fn soname_breakage(old: &Manifest, new: &Manifest, installed: &[Installed], replacing: &HashSet<String>) -> BTreeMap<String, Vec<String>> {
+    let new_provides: BTreeSet<&String> = new.sonames.provides.iter().collect();
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for gone in old.sonames.provides.iter().filter(|s| !new_provides.contains(s)) {
+        for i in installed {
+            if replacing.contains(i.name()) || i.name() == old.package.name {
+                continue;
+            }
+            if i.manifest.sonames.needs.iter().any(|n| n == gone) {
+                out.entry(gone.clone()).or_default().push(i.name().to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// `.novanew` / `.novasave` files below `<root>/etc`.
+pub fn pending_configs(root: &Path) -> Vec<PathBuf> {
+    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "novanew" || x == "novasave") {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root.join("etc"), &mut out);
+    out.sort();
+    out
+}
+
+/// One `nova doctor` finding.
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub ok: bool,
+    pub check: &'static str,
+    pub detail: String,
+}
+
+/// Health checks (docs/nova-cli.md `nova doctor`).
+pub fn doctor(cfg: &Config) -> Vec<Finding> {
+    let mut f = Vec::new();
+    let mut push = |ok: bool, check: &'static str, detail: String| f.push(Finding { ok, check, detail });
+
+    push(!cfg.paths.journal.exists(), "journal", if cfg.paths.journal.exists() { "interrupted transaction, run `nova recover`".into() } else { "no interrupted transaction".into() });
+
+    let db = crate::db::Db::new(&cfg.paths.db);
+    let installed = match db.load_all() {
+        Ok(i) => {
+            push(true, "database", format!("{} packages", i.len()));
+            i
+        }
+        Err(e) => {
+            push(false, "database", format!("{e:#}"));
+            vec![]
+        }
+    };
+    let leftovers: Vec<String> = installed
+        .iter()
+        .filter(|i| cfg.paths.db.join(&i.key).join("files.prev").exists())
+        .map(|i| i.key.clone())
+        .collect();
+    push(leftovers.is_empty(), "db leftovers", if leftovers.is_empty() { "none".into() } else { format!("files.prev of {}", leftovers.join(", ")) });
+
+    let missing: Vec<String> = installed
+        .iter()
+        .filter(|i| !cfg.paths.pkg_cache.join(i.manifest.file_name()).is_file())
+        .map(|i| format!("{} {}", i.name(), i.manifest.full_version()))
+        .collect();
+    push(missing.is_empty(), "cache guarantee", if missing.is_empty() { "every installed version is cached".into() } else { format!("not cached (no rollback without rebuild): {}", missing.join(", ")) });
+
+    let mut broken = Vec::new();
+    for i in &installed {
+        for e in i.files.iter().filter(|e| e.ty == FileType::Link) {
+            if let Ok(p) = join_under(&cfg.paths.root, &e.path) {
+                let target = if e.data.starts_with('/') { cfg.paths.root.join(e.data.trim_start_matches('/')) } else { p.parent().unwrap_or(&p).join(&e.data) };
+                if fs::symlink_metadata(&p).is_ok() && !target.exists() {
+                    broken.push(format!("/{} -> {} ({})", e.path, e.data, i.name()));
+                }
+            }
+        }
+    }
+    push(broken.is_empty(), "symlinks", if broken.is_empty() { "no broken package symlinks".into() } else { broken.join("; ") });
+
+    for r in &cfg.nova.repo {
+        let p = crate::repo::repo_paths(cfg, &r.name);
+        if !p.checkout.is_dir() {
+            push(false, "repository", format!("{}: never synced, run `nova sync`", r.name));
+        } else if let Some(w) = crate::repo::is_stale(cfg, r) {
+            push(false, "repository", w);
+        } else {
+            push(true, "repository", format!("{}: heartbeat fresh", r.name));
+        }
+    }
+
+    let pend = pending_configs(&cfg.paths.root);
+    push(pend.is_empty(), "config files", if pend.is_empty() { "no .novanew/.novasave".into() } else { format!("{} pending, run `nova config-diff`", pend.len()) });
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::State;
+
+    fn pkg(name: &str, reason: Reason, deps: &[&str], provides: &[&str], needs: &[&str]) -> Installed {
+        let m = format!(
+            "format_version = 1\n[package]\nname = \"{name}\"\nepoch = 0\nversion = \"1\"\nrelease = 1\narch = \"x86_64\"\ndescription = \"d\"\nlicense = [\"MIT\"]\norigin = \"source\"\ninstallonly = false\ninstalled_size = 0\n\
+             [dependencies]\nruntime = {deps:?}\n[sonames]\nprovides = {provides:?}\nneeds = {needs:?}\n\
+             [build]\ndate = 2026-01-01T00:00:00Z\nhost = \"favor\"\nnova_version = \"0.1.0\"\nrepo = \"t\"\nrecipe_sha256 = \"x\"\ncflags = \"\"\nldflags = \"\"\ncompiler = \"gcc\"\nsources = []\nsource_date_epoch = 0\n"
+        );
+        Installed {
+            key: name.into(),
+            manifest: Manifest::from_toml(&m).unwrap(),
+            files: vec![],
+            hooks: None,
+            state: State {
+                reason,
+                installed_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                transaction: 1,
+                options: Default::default(),
+                origin: crate::manifest::Origin::Source,
+                pinned: false,
+                repo: "t".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn orphan_detection() {
+        let all = vec![
+            pkg("app", Reason::Explicit, &["libfoo>=1"], &[], &[]),
+            pkg("libfoo", Reason::Dependency, &["libbar"], &[], &[]),
+            pkg("libbar", Reason::Dependency, &[], &[], &[]),
+            pkg("old-dep", Reason::Dependency, &[], &[], &[]),
+            pkg("meson", Reason::Build, &[], &[], &[]),
+        ];
+        let names = |v: Vec<&Installed>| v.iter().map(|i| i.name().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(orphans(&all, false)), ["old-dep"]);
+        assert_eq!(names(orphans(&all, true)), ["old-dep", "meson"]);
+    }
+
+    #[test]
+    fn soname_changes() {
+        let old = pkg("openssl", Reason::Explicit, &[], &["libssl.so.3", "libcrypto.so.3"], &[]);
+        let new = pkg("openssl", Reason::Explicit, &[], &["libssl.so.4", "libcrypto.so.4"], &[]);
+        let installed = vec![
+            old.clone(),
+            pkg("curl", Reason::Explicit, &[], &[], &["libssl.so.3", "libc.so.6"]),
+            pkg("python", Reason::Explicit, &[], &[], &["libcrypto.so.3"]),
+        ];
+        let b = soname_breakage(&old.manifest, &new.manifest, &installed, &HashSet::new());
+        assert_eq!(b["libssl.so.3"], ["curl"]);
+        assert_eq!(b["libcrypto.so.3"], ["python"]);
+        // rebuilt in the same transaction → not broken
+        let same_tx: HashSet<String> = ["curl".to_owned(), "python".to_owned()].into();
+        assert!(soname_breakage(&old.manifest, &new.manifest, &installed, &same_tx).is_empty());
+        assert!(soname_breakage(&old.manifest, &old.manifest, &installed, &HashSet::new()).is_empty());
+    }
+}

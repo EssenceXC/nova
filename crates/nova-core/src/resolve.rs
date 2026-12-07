@@ -19,6 +19,8 @@ pub struct Source {
     pub name: String,
     pub priority: i32,
     pub index: RepoIndex,
+    /// `trust = "unsigned"`: commits were not verified.
+    pub unsigned: bool,
 }
 
 impl Source {
@@ -49,26 +51,46 @@ impl Found<'_> {
 pub struct Recipes {
     /// Highest priority first.
     pub sources: Vec<Source>,
+    /// Local recipes that were dropped because lint found errors.
+    pub problems: Vec<String>,
 }
 
 impl Recipes {
     /// Local recipes (priority 1000) and checked-out repositories.
     pub fn load(cfg: &Config) -> Result<Self> {
         let mut sources = Vec::new();
+        let mut problems = Vec::new();
         let local = cfg.local_recipes();
         if local.is_dir() {
-            let index = RepoIndex::load(&local).with_context(|| format!("loading {}", local.display()))?;
-            sources.push(Source { name: "local".into(), priority: 1000, index });
+            let mut index = RepoIndex::load(&local).with_context(|| format!("loading {}", local.display()))?;
+            // Local recipes are not reviewed by anyone else: lint errors make them
+            // unavailable (dependencies may live in other repos, so E020 is ignored).
+            for f in index.failures.drain(..) {
+                problems.push(f.to_string());
+            }
+            let root = index.root.clone();
+            index.recipes.retain(|e| {
+                let ctx = nova_recipe::LintContext { recipe_dir: Some(&e.dir), repo_root: Some(&root), known_packages: None };
+                let errors: Vec<String> = nova_recipe::lint_recipe(&e.recipe, &ctx)
+                    .into_iter()
+                    .filter(|d| d.level == nova_recipe::Level::Error)
+                    .map(|d| d.with_file(&e.path).to_string())
+                    .collect();
+                problems.extend(errors.iter().cloned());
+                errors.is_empty()
+            });
+            sources.push(Source { name: "local".into(), priority: 1000, index, unsigned: false });
         }
         for r in &cfg.nova.repo {
             let dir = cfg.paths.repos.join(&r.name);
             if dir.is_dir() {
                 let index = RepoIndex::load(&dir).with_context(|| format!("loading {}", dir.display()))?;
-                sources.push(Source { name: r.name.clone(), priority: r.priority, index });
+                let unsigned = r.trust.as_deref() == Some("unsigned");
+                sources.push(Source { name: r.name.clone(), priority: r.priority, index, unsigned });
             }
         }
         sources.sort_by(|a, b| b.priority.cmp(&a.priority));
-        Ok(Self { sources })
+        Ok(Self { sources, problems })
     }
 
     pub fn is_empty(&self) -> bool {
