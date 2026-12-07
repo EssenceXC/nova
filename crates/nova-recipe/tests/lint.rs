@@ -241,7 +241,8 @@ fn shipped_recipes_only_have_the_known_warnings() {
     for d in lint_repo(&index) {
         // zlib (DSA-1024 + SHA-1) and gcc (DSA-1024 primary key) opt in to weak keys
         let in_recipe = |r: &str| d.file.as_ref().is_some_and(|f| f.ends_with(format!("{r}/recipe.toml")));
-        let expected = (d.code == "W003" && (in_recipe("zlib") || in_recipe("gcc")))
+        // DSA-1024 upstream keys: zlib, bash, tar, file; gcc's primary key
+        let expected = (d.code == "W003" && ["zlib", "gcc", "bash", "tar", "file"].iter().any(|r| in_recipe(r)))
             // gcc's toolchain sanity check is a script in files/
             || (d.code == "W020" && in_recipe("gcc"));
         assert!(expected, "{d}");

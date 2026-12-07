@@ -47,10 +47,17 @@ impl Fetched {
 
 const USER_AGENT: &str = concat!("nova/", env!("CARGO_PKG_VERSION"));
 
+/// No limit on the total transfer time (large tarballs on slow mirrors), but
+/// a stalled connection fails instead of hanging forever.
 fn agent() -> ureq::Agent {
+    use std::time::Duration;
     ureq::Agent::config_builder()
         .user_agent(USER_AGENT)
         .https_only(false) // transport policy is enforced by lint (E012)
+        .timeout_resolve(Some(Duration::from_secs(30)))
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
         .build()
         .into()
 }

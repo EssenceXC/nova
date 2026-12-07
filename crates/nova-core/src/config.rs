@@ -213,6 +213,13 @@ pub struct ProfileConfig {
     pub binds: Vec<PathBuf>,
     /// Recorded in the install DB (`stage = "temp"`: replaced later).
     pub stage: Option<String>,
+    /// Packages the resolver treats as installed while this profile is
+    /// active, like `--assume-installed` (the stage-1 toolchain in $FAVOR,
+    /// which is not in the DB).
+    #[serde(default)]
+    pub assume_installed: Vec<String>,
+    /// `${sysroot}` in recipes: the target root (gcc `--with-build-sysroot`).
+    pub sysroot: Option<PathBuf>,
 }
 
 impl Default for NovaConfig {
@@ -307,6 +314,12 @@ impl Config {
     }
 
     /// Activate `[profile.<name>]` (`--profile`).
+    /// `--assume-installed` values plus the active profile's `assume_installed`.
+    pub fn assumed(&self, cli: &[String]) -> std::collections::HashSet<String> {
+        let profile = self.active_profile().map(|p| p.assume_installed.as_slice()).unwrap_or_default();
+        cli.iter().chain(profile).cloned().collect()
+    }
+
     pub fn select_profile(&mut self, name: &str) -> Result<()> {
         let p = self.nova.profile.get(name).cloned().ok_or_else(|| {
             let known: Vec<&str> = self.nova.profile.keys().map(String::as_str).collect();

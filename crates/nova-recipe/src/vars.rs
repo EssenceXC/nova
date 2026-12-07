@@ -28,6 +28,8 @@ pub const KNOWN_VARIABLES: &[&str] = &[
     "arch",
     // bootstrap only (`[profile.cross]`): triplet of the build host
     "build_triplet",
+    // root the built programs will run in (`/`; `$FAVOR` while cross-compiling)
+    "sysroot",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -108,6 +110,8 @@ pub struct BuildEnv {
     /// Target triplet override (bootstrap profiles); `x86_64-…` becomes
     /// `i686-…` for multilib builds.
     pub chost: Option<String>,
+    /// `${sysroot}`: root the result runs in (profile `sysroot`, default `/`).
+    pub sysroot: String,
 }
 
 impl Default for BuildEnv {
@@ -120,6 +124,7 @@ impl Default for BuildEnv {
             multilib: false,
             build_triplet: "x86_64-pc-linux-gnu".into(),
             chost: None,
+            sysroot: "/".into(),
         }
     }
 }
@@ -149,6 +154,10 @@ impl Vars {
 
     /// Variables for building `recipe` in `env`.
     pub fn for_recipe(recipe: &Recipe, env: &BuildEnv) -> Self {
+        let chost = {
+            let base = env.chost.as_deref().unwrap_or("x86_64-pc-linux-gnu");
+            if env.multilib { base.replacen("x86_64", "i686", 1) } else { base.to_owned() }
+        };
         let p = &recipe.package;
         let [major, minor, patch] = version_parts(&p.version);
         let mm = if minor.is_empty() { major.clone() } else { format!("{major}.{minor}") };
@@ -168,13 +177,13 @@ impl Vars {
             .set("libdir", if env.multilib { "/usr/lib32" } else { "/usr/lib" })
             .set("sysconfdir", "/etc")
             .set("localstatedir", "/var")
-            .set("chost", {
-                let base = env.chost.as_deref().unwrap_or("x86_64-pc-linux-gnu");
-                if env.multilib { base.replacen("x86_64", "i686", 1) } else { base.to_owned() }
-            })
+            .set("chost", &chost)
             .set("jobs", env.jobs.to_string())
             .set("arch", "x86_64")
-            .set("build_triplet", &env.build_triplet);
+            .set("sysroot", &env.sysroot)
+            // Native builds (also multilib with -m32): build = host. Only a
+            // profile chost (cross-compiling) separates the two.
+            .set("build_triplet", if env.chost.is_some() { env.build_triplet.as_str() } else { chost.as_str() });
         // builddir depends on build.dir, which may itself use variables.
         let builddir = match &recipe.build.dir {
             Some(d) => match v.substitute(d) {
@@ -262,8 +271,20 @@ mod tests {
         let env = BuildEnv { chost: Some("x86_64-favor-linux-gnu".into()), build_triplet: "x86_64-pc-linux-gnu".into(), ..BuildEnv::default() };
         let v = Vars::for_recipe(&c, &env);
         assert_eq!(v.substitute("--host=${chost} --build=${build_triplet}").unwrap(), "--host=x86_64-favor-linux-gnu --build=x86_64-pc-linux-gnu");
-        let ml = Vars::for_recipe(&c, &BuildEnv { multilib: true, ..env });
+        let ml = Vars::for_recipe(&c, &BuildEnv { multilib: true, ..env.clone() });
         assert_eq!(ml.get("chost"), Some("i686-favor-linux-gnu"));
         assert_eq!(Vars::for_recipe(&r, &BuildEnv { multilib: true, ..BuildEnv::default() }).get("chost"), Some("i686-pc-linux-gnu"));
+
+        // Native builds: build = host (multilib too), so configure does not
+        // think it is cross-compiling. Only a profile chost separates them.
+        let native = Vars::for_recipe(&r, &BuildEnv::default());
+        assert_eq!(native.get("build_triplet"), Some("x86_64-pc-linux-gnu"));
+        assert_eq!(native.get("sysroot"), Some("/"));
+        let ml_native = Vars::for_recipe(&r, &BuildEnv { multilib: true, ..BuildEnv::default() });
+        assert_eq!(ml_native.get("build_triplet"), Some("i686-pc-linux-gnu"));
+        let cross = Vars::for_recipe(&c, &BuildEnv { sysroot: "/mnt/favor".into(), ..env });
+        assert_eq!(cross.get("build_triplet"), Some("x86_64-pc-linux-gnu"));
+        assert_eq!(cross.get("chost"), Some("x86_64-favor-linux-gnu"));
+        assert_eq!(cross.get("sysroot"), Some("/mnt/favor"));
     }
 }

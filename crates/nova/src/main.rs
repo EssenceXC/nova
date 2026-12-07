@@ -588,7 +588,16 @@ fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags
         tx.fail()?;
         return Err(e.context("nothing was changed on the system; built packages stay in the cache"));
     }
-    tx.apply(pending)?;
+    // A conflict is detected before this batch changes anything; earlier
+    // batches may already be applied, so the transaction is still closed
+    // (otherwise it would stay `applying` and block the next command).
+    if let Err(e) = tx.apply(pending) {
+        if applied_any {
+            let _ = tx.finish();
+            return Err(e.context("earlier packages of this transaction were installed"));
+        }
+        return Err(e);
+    }
     tx.finish()?;
     println!(":: transaction {txid} done");
     Ok(())
@@ -630,7 +639,7 @@ fn cmd_install(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags, asdeps: bool
         cfg,
         recipes: &recipes,
         installed: &inst,
-        assume: flags.assume_installed.iter().cloned().collect(),
+        assume: cfg.assumed(&flags.assume_installed),
         cli_options: cli_options(&recipes, &names, &flags.options)?,
         rebuild,
         run_checks: !flags.nocheck && (flags.check || cfg.nova.build.run_checks),
@@ -670,7 +679,7 @@ fn cmd_upgrade(ctx: &Ctx, flags: BuildFlags, exclude: Vec<String>, only: Vec<Str
         cfg,
         recipes: &recipes,
         installed: &inst,
-        assume: flags.assume_installed.iter().cloned().collect(),
+        assume: cfg.assumed(&flags.assume_installed),
         cli_options: BTreeMap::new(),
         rebuild: false,
         run_checks: !flags.nocheck && (flags.check || cfg.nova.build.run_checks),
@@ -782,7 +791,7 @@ fn cmd_build(ctx: &Ctx, package: String, flags: BuildFlags, output: Option<PathB
         cfg,
         recipes: &recipes,
         installed: &inst,
-        assume: flags.assume_installed.iter().cloned().collect(),
+        assume: cfg.assumed(&flags.assume_installed),
         cli_options: cli_options(&recipes, std::slice::from_ref(&package), &flags.options)?,
         rebuild: true,
         run_checks: false,

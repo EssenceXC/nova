@@ -109,7 +109,7 @@ pub fn plan_steps(p: &StepPlan<'_>) -> Result<Vec<Cmd>> {
             conf.extend(s(&["--prefix=/usr", "--sysconfdir=/etc", "--localstatedir=/var"]));
             conf.push(format!("--libdir={}", v.get("libdir").unwrap_or("/usr/lib")));
             let chost = v.get("chost").unwrap_or("x86_64-pc-linux-gnu");
-            conf.push(format!("--build={chost}"));
+            conf.push(format!("--build={}", v.get("build_triplet").unwrap_or(chost)));
             conf.push(format!("--host={chost}"));
             if !b.static_libs {
                 conf.push("--disable-static".into());
@@ -518,6 +518,7 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
         multilib: req.variant == Variant::Multilib,
         build_triplet: cfg.active_profile().and_then(|p| p.build_triplet.clone()).unwrap_or_else(|| "x86_64-pc-linux-gnu".into()),
         chost: cfg.active_profile().and_then(|p| p.chost.clone()),
+        sysroot: cfg.active_profile().and_then(|p| p.sysroot.as_ref()).map_or_else(|| "/".into(), |p| p.display().to_string()),
     };
     let host_vars = Vars::for_recipe(r, &env_for(&wd.src, &wd.dest, &files_dir));
 
@@ -661,7 +662,7 @@ mod tests {
     }
 
     fn plan(r: &Recipe, opts: &OptionSet, variant: Variant, checks: bool) -> Vec<Cmd> {
-        let env = BuildEnv { srcdir: SB_SRC.into(), destdir: SB_DEST.into(), filesdir: SB_FILES.into(), jobs: 4, multilib: variant == Variant::Multilib, build_triplet: "x".into(), chost: None };
+        let env = BuildEnv { srcdir: SB_SRC.into(), destdir: SB_DEST.into(), filesdir: SB_FILES.into(), jobs: 4, multilib: variant == Variant::Multilib, build_triplet: "x".into(), chost: None, sysroot: "/".into() };
         let mut vars = Vars::for_recipe(r, &env);
         vars.set("builddir", "/build/src/foo-1.0");
         plan_steps(&StepPlan { recipe: r, options: opts, variant, vars: &vars, run_checks: checks, jobs: 4 }).unwrap()
@@ -691,6 +692,7 @@ mod tests {
         let cmds = plan(&r, &OptionSet::new(), Variant::Multilib, false);
         let conf = cmds[0].argv.join(" ");
         assert!(conf.contains("--libdir=/usr/lib32") && conf.contains("--host=i686-pc-linux-gnu") && conf.ends_with("--disable-xz"), "{conf}");
+        assert!(conf.contains("--build=i686-pc-linux-gnu"), "multilib is a native build: {conf}");
     }
 
     #[test]

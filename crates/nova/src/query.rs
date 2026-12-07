@@ -256,7 +256,7 @@ pub(crate) fn cmd_rebuild(ctx: &Ctx, packages: Vec<String>, all: bool, flags: Bu
         cfg,
         recipes: &recipes,
         installed: &inst,
-        assume: flags.assume_installed.iter().cloned().collect(),
+        assume: cfg.assumed(&flags.assume_installed),
         cli_options: cli_options(&recipes, &packages, &flags.options)?,
         rebuild: true,
         run_checks: !flags.nocheck && (flags.check || cfg.nova.build.run_checks),
