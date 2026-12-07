@@ -18,6 +18,7 @@ pub mod options;
 pub mod package;
 pub mod repo;
 pub mod resolve;
+pub mod scaffold;
 pub mod pgp;
 pub mod tx;
 pub mod util;

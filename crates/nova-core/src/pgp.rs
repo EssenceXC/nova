@@ -105,3 +105,23 @@ pub fn verify_clearsigned(message: &[u8], certs: Vec<Cert>, allow_weak: bool) ->
     std::io::copy(&mut v, &mut out).map_err(|e| fail!(Verify, "{e}"))?;
     Ok(out)
 }
+
+/// Issuer fingerprints of the signature(s) in `sig` (for `nova new`).
+pub fn signature_issuers(sig: &[u8]) -> Vec<String> {
+    use openpgp::packet::Packet;
+    use openpgp::parse::PacketParserResult;
+    let mut out = Vec::new();
+    let Ok(mut ppr) = openpgp::parse::PacketParser::from_bytes(sig) else { return out };
+    while let PacketParserResult::Some(pp) = ppr {
+        if let Packet::Signature(s) = &pp.packet {
+            for f in s.issuer_fingerprints() {
+                out.push(f.to_hex());
+            }
+        }
+        match pp.recurse() {
+            Ok((_, next)) => ppr = next,
+            Err(_) => break,
+        }
+    }
+    out
+}

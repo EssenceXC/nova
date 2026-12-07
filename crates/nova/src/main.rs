@@ -17,6 +17,42 @@ use nova_core::tx::{self, Op, Tx, TxState};
 use nova_core::{archive, util};
 use nova_recipe::{Diagnostic, Level, RepoIndex, lint_file, lint_repo};
 
+/// Output must never abort a transaction: these shadow std's `print!`/
+/// `println!` (which panic on a closed pipe) and drop write errors.
+macro_rules! print {
+    ($($t:tt)*) => {{
+        let _ = ::std::io::Write::write_fmt(&mut $crate::Out, format_args!($($t)*));
+    }};
+}
+macro_rules! println {
+    () => { print!("\n") };
+    ($($t:tt)*) => {{
+        print!($($t)*);
+        print!("\n");
+    }};
+}
+
+/// stdout that pretends to succeed once the reader has gone away.
+struct Out;
+
+impl Write for Out {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match io::stdout().write(buf) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(buf.len()),
+            r => r,
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match io::stdout().flush() {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            r => r,
+        }
+    }
+}
+
+mod query;
+use query::*;
+
 #[derive(Parser)]
 #[command(name = "nova", version, about = "Favor Linux package manager")]
 struct Cli {
@@ -131,6 +167,60 @@ enum Command {
     },
     /// Fetch all configured repositories and verify their signatures
     Sync,
+    /// Search recipe names and descriptions
+    Search {
+        regex: String,
+        /// Search installed packages instead of recipes
+        #[arg(long)]
+        installed: bool,
+        /// Only this repository
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Print a recipe
+    Recipe {
+        package: String,
+        /// Print its location only
+        #[arg(long)]
+        path: bool,
+    },
+    /// Dependency tree from the recipes
+    Deps {
+        package: String,
+        /// Recipes that depend on the package
+        #[arg(long)]
+        reverse: bool,
+        /// Include build (and check) dependencies
+        #[arg(long)]
+        build: bool,
+        /// Maximum depth
+        #[arg(long, default_value_t = 32)]
+        depth: usize,
+    },
+    /// Rebuild and reinstall installed packages at the same version
+    Rebuild {
+        packages: Vec<String>,
+        #[command(flatten)]
+        flags: BuildFlags,
+    },
+    /// Re-download a recipe's sources and print their sha256
+    Checksum { package: String },
+    /// Scaffold a recipe from a tarball URL
+    New {
+        name: String,
+        /// Tarball URL (https)
+        #[arg(long)]
+        url: String,
+        /// Build system (default: guessed from the archive)
+        #[arg(long)]
+        system: Option<String>,
+        /// Category directory
+        #[arg(long, default_value = "extra")]
+        category: String,
+        /// Repository directory to write into (default: local recipes dir)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// Exclude packages from upgrades
     Pin { packages: Vec<String> },
     /// Include pinned packages in upgrades again
@@ -193,7 +283,7 @@ fn confirm(ctx: &Ctx, question: &str) -> Result<bool> {
         return Ok(true);
     }
     print!(":: {question} [Y/n] ");
-    io::stdout().flush()?;
+    Out.flush()?;
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line)?;
     Ok(matches!(line.trim(), "" | "y" | "Y" | "yes"))
@@ -202,7 +292,7 @@ fn confirm(ctx: &Ctx, question: &str) -> Result<bool> {
 /// Confirmation that `--yes` does not answer (security-relevant), default no.
 fn confirm_explicit(question: &str) -> Result<bool> {
     print!(":: {question} [y/N] ");
-    io::stdout().flush()?;
+    Out.flush()?;
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line)?;
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
@@ -277,7 +367,7 @@ fn print_plan(items: &[PlanItem<'_>]) {
 /// package of this plan is built only after that one is installed.
 fn build_and_apply(ctx: &Ctx, items: Vec<PlanItem<'_>>, flags: &BuildFlags, command: &str, overwrite: &[String]) -> Result<()> {
     let cfg = &ctx.cfg;
-    let mut stdout = io::stdout();
+    let mut stdout = Out;
     let mut tx = Tx::begin(cfg, command, &mut stdout)?;
     tx.set_overwrite(overwrite)?;
     tx.set_state(TxState::Building)?;
@@ -285,7 +375,7 @@ fn build_and_apply(ctx: &Ctx, items: Vec<PlanItem<'_>>, flags: &BuildFlags, comm
     let mut pending: Vec<Op> = Vec::new();
     let mut pending_names: HashSet<String> = HashSet::new();
     let mut applied_any = false;
-    let mut out = io::stdout();
+    let mut out = Out;
 
     let plan_names: HashSet<String> = items.iter().map(|i| i.name.clone()).collect();
     let all_installed = installed(cfg)?;
@@ -387,7 +477,7 @@ fn cmd_install(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags, asdeps: bool
         if ctx.dry_run || !confirm(ctx, "Proceed?")? {
             return Ok(());
         }
-        let mut out = io::stdout();
+        let mut out = Out;
         let mut tx = Tx::begin(cfg, &format!("nova install {}", files.join(" ")), &mut out)?;
         tx.set_overwrite(&overwrite)?;
         let ops = files.iter().map(|f| Op::Install { file: PathBuf::from(f), reason, repo: "local-file".into() }).collect();
@@ -493,7 +583,7 @@ fn cmd_remove(ctx: &Ctx, packages: Vec<String>, cascade: bool, nosave: bool) -> 
     if ctx.dry_run || !confirm(ctx, "Proceed?")? {
         return Ok(());
     }
-    let mut out = io::stdout();
+    let mut out = Out;
     let mut tx = Tx::begin(cfg, &format!("nova remove {}", packages.join(" ")), &mut out)?;
     let id = tx.id();
     tx.apply(keys.iter().map(|i| Op::Remove { key: i.key.clone(), nosave }).collect())?;
@@ -544,7 +634,7 @@ fn cmd_build(ctx: &Ctx, package: String, flags: BuildFlags, output: Option<PathB
         runtime_deps,
         tag: "build".into(),
     };
-    let file = build::build(cfg, &req, &mut io::stdout())?;
+    let file = build::build(cfg, &req, &mut Out)?;
     println!(":: {}", file.display());
     if let Some(dir) = output {
         std::fs::create_dir_all(&dir)?;
@@ -705,7 +795,7 @@ fn cmd_sync(cfg: &Config) -> Result<()> {
     }
     let mut failed = None;
     for r in &cfg.nova.repo {
-        if let Err(e) = nova_core::repo::sync_repo(cfg, r, &mut io::stdout()) {
+        if let Err(e) = nova_core::repo::sync_repo(cfg, r, &mut Out) {
             eprintln!("error: {}: {e:#}", r.name);
             failed = Some(e);
         }
@@ -748,7 +838,7 @@ fn cmd_autoremove(ctx: &Ctx, build_deps: bool) -> Result<()> {
     if ctx.dry_run || !confirm(ctx, "Proceed?")? {
         return Ok(());
     }
-    let mut out = io::stdout();
+    let mut out = Out;
     let mut tx = Tx::begin(cfg, "nova autoremove", &mut out)?;
     tx.apply(orphans.iter().map(|i| Op::Remove { key: i.key.clone(), nosave: false }).collect())?;
     tx.finish()?;
@@ -784,7 +874,7 @@ fn cmd_config_diff(ctx: &Ctx) -> Result<()> {
             } else {
                 print!("   [d]iff with current, [r]estore, [x] delete, [s]kip? ");
             }
-            io::stdout().flush()?;
+            Out.flush()?;
             let mut a = String::new();
             io::stdin().lock().read_line(&mut a)?;
             match (a.trim(), is_new) {
@@ -851,7 +941,25 @@ fn cmd_lint(paths: Vec<PathBuf>, strict: bool) -> Result<bool> {
     Ok(!(errors > 0 || (strict && warnings > 0)))
 }
 
+
+/// Read-only commands die quietly on a closed pipe (`nova list | head`).
+fn read_only(c: &Command) -> bool {
+    matches!(
+        c,
+        Command::List { .. } | Command::Files { .. } | Command::Owns { .. } | Command::Info { .. } | Command::Verify { .. }
+            | Command::History { .. } | Command::Search { .. } | Command::Recipe { .. } | Command::Deps { .. }
+            | Command::CheckLibs | Command::Doctor | Command::Lint { .. }
+    )
+}
+
 fn run(cli: Cli) -> Result<bool> {
+    if read_only(&cli.command) {
+        // SAFETY: called before any threads are spawned; restores the default
+        // SIGPIPE action that the Rust runtime replaced with SIG_IGN.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     if let Command::Lint { paths, strict } = cli.command {
         return cmd_lint(paths, strict);
     }
@@ -879,13 +987,19 @@ fn run(cli: Cli) -> Result<bool> {
             if ctx.dry_run || !confirm(&ctx, "Proceed?")? {
                 return Ok(true);
             }
-            let id = tx::rollback(cfg, txid, &mut io::stdout())?;
+            let id = tx::rollback(cfg, txid, &mut Out)?;
             println!(":: transaction {id} done");
         }
         Command::Recover { rollback } => {
-            tx::recover(cfg, rollback, &mut io::stdout())?;
+            tx::recover(cfg, rollback, &mut Out)?;
         }
         Command::Sync => cmd_sync(cfg)?,
+        Command::Search { regex, installed, repo } => return cmd_search(cfg, &regex, installed, repo.as_deref()),
+        Command::Recipe { package, path } => cmd_recipe(cfg, &package, path)?,
+        Command::Deps { package, reverse, build, depth } => cmd_deps(cfg, &package, reverse, build, depth)?,
+        Command::Rebuild { packages, flags } => cmd_rebuild(&ctx, packages, flags)?,
+        Command::Checksum { package } => cmd_checksum(cfg, &package)?,
+        Command::New { name, url, system, category, dir } => cmd_new(cfg, &name, &url, system.as_deref(), &category, dir)?,
         Command::Pin { packages } => update_state(cfg, &packages, |i| i.state.pinned = true)?,
         Command::Unpin { packages } => update_state(cfg, &packages, |i| i.state.pinned = false)?,
         Command::Mark { packages, explicit, .. } => {
