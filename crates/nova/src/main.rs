@@ -95,6 +95,24 @@ struct BuildFlags {
     /// Apply even if an upgrade drops a SONAME that installed packages need
     #[arg(long)]
     break_sonames: bool,
+    /// Use the upstream binary ([binary]) of the named packages
+    #[arg(long)]
+    binary: bool,
+    /// Build from source even if prefer_binary/package.toml say binary
+    #[arg(long, conflicts_with = "binary")]
+    source: bool,
+}
+
+impl BuildFlags {
+    fn binary_choice(&self) -> Option<bool> {
+        if self.binary {
+            Some(true)
+        } else if self.source {
+            Some(false)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -120,6 +138,9 @@ enum Command {
         /// Also remove packages that depend on them
         #[arg(long)]
         cascade: bool,
+        /// Also remove dependencies that nothing needs afterwards
+        #[arg(long)]
+        recursive: bool,
         /// Delete modified config files instead of saving them as .novasave
         #[arg(long)]
         nosave: bool,
@@ -131,6 +152,9 @@ enum Command {
         /// Do not upgrade this package
         #[arg(long)]
         exclude: Vec<String>,
+        /// Upgrade only these packages
+        #[arg(long, num_args = 1..)]
+        only: Vec<String>,
     },
     /// Build into the package cache only
     Build {
@@ -143,10 +167,24 @@ enum Command {
     },
     /// List installed packages
     List {
+        /// Only explicitly installed packages
         #[arg(long)]
         explicit: bool,
+        /// Only packages installed as dependencies
         #[arg(long)]
         deps: bool,
+        /// Dependencies nothing explicit needs anymore
+        #[arg(long)]
+        orphans: bool,
+        /// Packages not built from source (upstream-binary, binary-only)
+        #[arg(long)]
+        binary: bool,
+        /// Packages without a recipe in any repository
+        #[arg(long)]
+        foreign: bool,
+        /// Packages with a newer recipe
+        #[arg(long)]
+        upgradable: bool,
     },
     /// Files of an installed package
     Files { package: String },
@@ -157,7 +195,12 @@ enum Command {
     /// Compare installed files with the DB
     Verify { packages: Vec<String> },
     /// List transactions, or show one
-    History { txid: Option<u64> },
+    History {
+        txid: Option<u64>,
+        /// Show only the last N transactions
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// Reverse a transaction
     Rollback { txid: u64 },
     /// Finish (default) or roll back an interrupted transaction
@@ -359,13 +402,38 @@ fn print_plan(items: &[PlanItem<'_>]) {
         };
         let opts: Vec<String> = it.options.iter().map(|(k, v)| format!("{k}={}", if *v { "on" } else { "off" })).collect();
         let extra = if opts.is_empty() { String::new() } else { format!("  [{}]", opts.join(" ")) };
-        println!("   {what}  ({}){extra}", it.found.source.name);
+        let bin = if it.binary { "  [binary]" } else { "" };
+        println!("   {what}  ({}){extra}{bin}", it.found.source.name);
     }
+}
+
+/// SONAMEs that `ops` would drop although installed packages outside
+/// `exclude` still need them: `(user, soname, provider)`.
+fn soname_breaks(ops: &[Op], installed: &[Installed], exclude: &HashSet<String>) -> Result<Vec<(String, String, String)>> {
+    let mut out = Vec::new();
+    for op in ops {
+        let Op::Install { file, .. } = op else { continue };
+        let new = archive::read_meta(file)?.manifest;
+        let Some(old) = installed.iter().find(|i| i.name() == new.package.name) else { continue };
+        for (soname, users) in nova_core::maint::soname_breakage(&old.manifest, &new, installed, exclude) {
+            for u in users {
+                out.push((u, soname.clone(), new.package.name.clone()));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// Build every item and apply in rounds: a package whose build depends on a
 /// package of this plan is built only after that one is installed.
-fn build_and_apply(ctx: &Ctx, items: Vec<PlanItem<'_>>, flags: &BuildFlags, command: &str, overwrite: &[String]) -> Result<()> {
+///
+/// Before each round is applied, installed packages that need a SONAME the
+/// round drops are rebuilt (same version) against the new libraries, which
+/// are staged into a build overlay — the system is untouched until apply
+/// (docs/package-format.md §8).
+fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags: &BuildFlags, command: &str, overwrite: &[String]) -> Result<()> {
     let cfg = &ctx.cfg;
     let mut stdout = Out;
     let mut tx = Tx::begin(cfg, command, &mut stdout)?;
@@ -377,79 +445,122 @@ fn build_and_apply(ctx: &Ctx, items: Vec<PlanItem<'_>>, flags: &BuildFlags, comm
     let mut applied_any = false;
     let mut out = Out;
 
-    let plan_names: HashSet<String> = items.iter().map(|i| i.name.clone()).collect();
+    let mut plan_names: HashSet<String> = items.iter().map(|i| i.name.clone()).collect();
     let all_installed = installed(cfg)?;
-    let guard = |ops: &[Op]| -> Result<()> {
-        if flags.break_sonames {
-            return Ok(());
-        }
-        let mut problems = Vec::new();
-        for op in ops {
-            let Op::Install { file, .. } = op else { continue };
-            let new = archive::read_meta(file)?.manifest;
-            let Some(old) = all_installed.iter().find(|i| i.name() == new.package.name) else { continue };
-            for (soname, users) in nova_core::maint::soname_breakage(&old.manifest, &new, &all_installed, &plan_names) {
-                problems.push(format!("{} drops {soname}, needed by {}", new.package.name, users.join(", ")));
+    let stage_root = cfg.paths.build_dir.join(format!(".stage-{txid}"));
+    let mut staged: Vec<PathBuf> = Vec::new();
+
+    // Rebuild dependants of dropped SONAMEs into `pending`, or explain why not.
+    let mut settle = |pending: &mut Vec<Op>, pending_names: &mut HashSet<String>, plan_names: &mut HashSet<String>| -> Result<()> {
+        loop {
+            let breaks = soname_breaks(pending, &all_installed, plan_names)?;
+            if breaks.is_empty() {
+                return Ok(());
+            }
+            if flags.break_sonames {
+                for (u, so, p) in &breaks {
+                    println!("warning: {p} drops {so}, still needed by {u} (--break-sonames)");
+                }
+                return Ok(());
+            }
+            let mut blocked = Vec::new();
+            let mut todo: Vec<(String, String)> = Vec::new();
+            for (u, so, p) in &breaks {
+                let inst = all_installed.iter().find(|i| i.name() == u).expect("user is installed");
+                match recipes.lookup(u) {
+                    _ if inst.state.origin != nova_core::manifest::Origin::Source => {
+                        blocked.push(format!("{p} drops {so}, needed by {u} ({} package, cannot be rebuilt)", inst.state.origin));
+                    }
+                    Some(f) if f.full_version() == inst.manifest.full_version() => {
+                        if !todo.iter().any(|(n, _)| n == u) {
+                            todo.push((u.clone(), format!("{so} dropped by {p}")));
+                        }
+                    }
+                    Some(f) => blocked.push(format!("{p} drops {so}, needed by {u} (recipe has {}, installed {}: upgrade it in the same command)", f.full_version(), inst.manifest.full_version())),
+                    None => blocked.push(format!("{p} drops {so}, needed by {u} (no recipe to rebuild it)")),
+                }
+            }
+            if !blocked.is_empty() {
+                return Err(nova_core::Failure::Resolve(format!(
+                    "SONAME change would break installed packages:\n  {}\nhint: include them in the same command, or pass --break-sonames and rebuild them afterwards",
+                    blocked.join("\n  ")
+                ))
+                .into());
+            }
+            // Stage every package of this round that is not staged yet.
+            for op in pending.iter() {
+                let Op::Install { file, .. } = op else { continue };
+                let dir = stage_root.join(file.file_name().unwrap_or_default());
+                if !staged.contains(&dir) {
+                    util::remove_dir_all_if_exists(&dir)?;
+                    archive::stage(file, &dir)?;
+                    staged.push(dir);
+                }
+            }
+            for (name, why) in todo {
+                let inst = all_installed.iter().find(|i| i.name() == name).expect("user is installed");
+                let f = recipes.lookup(&name).expect("checked above");
+                println!(":: rebuilding {name} {} ({why})", inst.manifest.full_version());
+                let req = BuildRequest {
+                    entry: f.entry,
+                    repo: &f.source.name,
+                    keys_dir: Some(f.source.keys_dir()),
+                    options: inst.state.options.clone(),
+                    variant: f.variant,
+                    run_checks: run_checks(cfg, flags, &name),
+                    runtime_deps: inst.manifest.dependencies.runtime.clone(),
+                    tag: txid.to_string(),
+                    overlay: staged.clone(),
+                    binary: false,
+                };
+                let file = build::build(cfg, &req, &mut Out).map_err(|e| e.context(format!("SONAME rebuild of {name}")))?;
+                // Reason::Dependency keeps the installed reason.
+                pending.push(Op::Install { file, reason: Reason::Dependency, repo: f.source.name.clone() });
+                pending_names.insert(name.clone());
+                plan_names.insert(name);
             }
         }
-        if problems.is_empty() {
-            return Ok(());
-        }
-        Err(nova_core::Failure::Resolve(format!(
-            "SONAME change would break installed packages:\n  {}\nhint: include them in the same command (`nova install --rebuild <pkg>...`), or pass --break-sonames and rebuild them afterwards",
-            problems.join("\n  ")
-        ))
-        .into())
     };
 
-    for it in &items {
-        let needs_pending = it.build_deps.iter().any(|d| {
-            d.parse::<nova_recipe::Dependency>().is_ok_and(|d| pending_names.contains(&d.name))
-        });
-        if needs_pending {
-            if let Err(e) = guard(&pending) {
-                if !applied_any {
-                    tx.fail()?;
-                }
-                return Err(e);
+    let result = (|| -> Result<()> {
+        for it in &items {
+            let needs_pending = it.build_deps.iter().any(|d| {
+                d.parse::<nova_recipe::Dependency>().is_ok_and(|d| pending_names.contains(&d.name))
+            });
+            if needs_pending {
+                settle(&mut pending, &mut pending_names, &mut plan_names)?;
+                tx.apply(std::mem::take(&mut pending))?;
+                pending_names.clear();
+                applied_any = true;
+                tx.set_state(TxState::Building)?;
             }
-            tx.apply(std::mem::take(&mut pending))?;
-            pending_names.clear();
-            applied_any = true;
-            tx.set_state(TxState::Building)?;
+            let req = BuildRequest {
+                entry: it.found.entry,
+                repo: &it.found.source.name,
+                keys_dir: Some(it.found.source.keys_dir()),
+                options: it.options.clone(),
+                variant: it.found.variant,
+                run_checks: run_checks(cfg, flags, &it.name),
+                runtime_deps: it.runtime_deps.clone(),
+                tag: txid.to_string(),
+                overlay: vec![],
+                binary: it.binary,
+            };
+            let file = build::build(cfg, &req, &mut out)?;
+            pending.push(Op::Install { file, reason: it.reason, repo: it.found.source.name.clone() });
+            pending_names.insert(it.name.clone());
         }
-        let req = BuildRequest {
-            entry: it.found.entry,
-            repo: &it.found.source.name,
-            keys_dir: Some(it.found.source.keys_dir()),
-            options: it.options.clone(),
-            variant: it.found.variant,
-            run_checks: run_checks(cfg, flags, &it.name),
-            runtime_deps: it.runtime_deps.clone(),
-            tag: txid.to_string(),
-        };
-        match build::build(cfg, &req, &mut out) {
-            Ok(file) => {
-                pending.push(Op::Install { file, reason: it.reason, repo: it.found.source.name.clone() });
-                pending_names.insert(it.name.clone());
-            }
-            Err(e) => {
-                if applied_any {
-                    let _ = tx.finish();
-                    return Err(e.context("earlier packages of this transaction were installed"));
-                }
-                tx.fail()?;
-                return Err(e.context("nothing was changed on the system"));
-            }
-        }
-    }
-    if let Err(e) = guard(&pending) {
+        settle(&mut pending, &mut pending_names, &mut plan_names)?;
+        Ok(())
+    })();
+    let _ = util::remove_dir_all_if_exists(&stage_root);
+    if let Err(e) = result {
         if applied_any {
             let _ = tx.finish();
-        } else {
-            tx.fail()?;
+            return Err(e.context("earlier packages of this transaction were installed"));
         }
-        return Err(e.context("nothing of this batch was installed; built packages stay in the cache"));
+        tx.fail()?;
+        return Err(e.context("nothing was changed on the system; built packages stay in the cache"));
     }
     tx.apply(pending)?;
     tx.finish()?;
@@ -497,6 +608,7 @@ fn cmd_install(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags, asdeps: bool
         cli_options: cli_options(&recipes, &names, &flags.options)?,
         rebuild,
         run_checks: !flags.nocheck && (flags.check || cfg.nova.build.run_checks),
+        binary_cli: flags.binary_choice(),
     };
     let (items, notes) = planner.plan(&names, reason)?;
     for n in &notes {
@@ -510,10 +622,10 @@ fn cmd_install(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags, asdeps: bool
     if ctx.dry_run || !confirm(ctx, "Proceed?")? || !check_unsigned(&items, &flags)? {
         return Ok(());
     }
-    build_and_apply(ctx, items, &flags, &format!("nova install {}", names.join(" ")), &overwrite)
+    build_and_apply(ctx, &recipes, items, &flags, &format!("nova install {}", names.join(" ")), &overwrite)
 }
 
-fn cmd_upgrade(ctx: &Ctx, flags: BuildFlags, exclude: Vec<String>) -> Result<()> {
+fn cmd_upgrade(ctx: &Ctx, flags: BuildFlags, exclude: Vec<String>, only: Vec<String>) -> Result<()> {
     let cfg = &ctx.cfg;
     let mut stale = Vec::new();
     for r in &cfg.nova.repo {
@@ -536,8 +648,18 @@ fn cmd_upgrade(ctx: &Ctx, flags: BuildFlags, exclude: Vec<String>) -> Result<()>
         cli_options: BTreeMap::new(),
         rebuild: false,
         run_checks: !flags.nocheck && (flags.check || cfg.nova.build.run_checks),
+        binary_cli: flags.binary_choice(),
     };
-    let names: Vec<String> = planner.upgradable().into_iter().filter(|n| !exclude.contains(n)).collect();
+    for o in &only {
+        if !inst.iter().any(|i| i.name() == o) {
+            bail!("{o} is not installed");
+        }
+    }
+    let names: Vec<String> = planner
+        .upgradable()
+        .into_iter()
+        .filter(|n| !exclude.contains(n) && (only.is_empty() || only.contains(n)))
+        .collect();
     if names.is_empty() {
         println!(":: everything is up to date");
         return Ok(());
@@ -549,10 +671,10 @@ fn cmd_upgrade(ctx: &Ctx, flags: BuildFlags, exclude: Vec<String>) -> Result<()>
     if ctx.dry_run || !confirm(ctx, "Proceed?")? || !check_unsigned(&items, &flags)? {
         return Ok(());
     }
-    build_and_apply(ctx, items, &flags, "nova upgrade", &[])
+    build_and_apply(ctx, &recipes, items, &flags, "nova upgrade", &[])
 }
 
-fn cmd_remove(ctx: &Ctx, packages: Vec<String>, cascade: bool, nosave: bool) -> Result<()> {
+fn cmd_remove(ctx: &Ctx, packages: Vec<String>, cascade: bool, recursive: bool, nosave: bool) -> Result<()> {
     let cfg = &ctx.cfg;
     let inst = installed(cfg)?;
     let mut names: HashSet<String> = HashSet::new();
@@ -573,6 +695,16 @@ fn cmd_remove(ctx: &Ctx, packages: Vec<String>, cascade: bool, nosave: bool) -> 
         }
         for r in rdeps {
             names.insert(r.name().to_owned());
+        }
+    }
+    if recursive {
+        // Dependencies that become orphans once these are gone.
+        let before: HashSet<String> = nova_core::maint::orphans(&inst, false).iter().map(|i| i.key.clone()).collect();
+        let rest: Vec<Installed> = inst.iter().filter(|i| !names.contains(i.name()) && !names.contains(&i.key)).cloned().collect();
+        for o in nova_core::maint::orphans(&rest, false) {
+            if !before.contains(&o.key) {
+                names.insert(o.name().to_owned());
+            }
         }
     }
     let keys: Vec<&Installed> = inst.iter().filter(|i| names.contains(i.name()) || names.contains(&i.key)).collect();
@@ -605,6 +737,7 @@ fn cmd_build(ctx: &Ctx, package: String, flags: BuildFlags, output: Option<PathB
         cli_options: cli_options(&recipes, std::slice::from_ref(&package), &flags.options)?,
         rebuild: true,
         run_checks: false,
+        binary_cli: flags.binary_choice(),
     };
     // Reuse the planner for options and dependency lists; missing build deps are only reported.
     let (items, _) = planner.plan(std::slice::from_ref(&package), Reason::Explicit).or_else(|e| {
@@ -612,11 +745,12 @@ fn cmd_build(ctx: &Ctx, package: String, flags: BuildFlags, output: Option<PathB
         Ok::<_, anyhow::Error>((vec![], vec![]))
     })?;
     let item = items.into_iter().find(|i| i.name == found.package_name());
-    let (options, runtime_deps) = match &item {
-        Some(i) => (i.options.clone(), i.runtime_deps.clone()),
+    let (options, runtime_deps, binary) = match &item {
+        Some(i) => (i.options.clone(), i.runtime_deps.clone(), i.binary),
         None => (
             nova_core::options::resolve(&found.entry.recipe, cfg, &BTreeMap::new(), None)?,
             found.entry.recipe.dependencies.runtime.clone(),
+            false,
         ),
     };
     if ctx.dry_run {
@@ -633,6 +767,8 @@ fn cmd_build(ctx: &Ctx, package: String, flags: BuildFlags, output: Option<PathB
         run_checks: run_checks(cfg, &flags, &package),
         runtime_deps,
         tag: "build".into(),
+        overlay: vec![],
+        binary,
     };
     let file = build::build(cfg, &req, &mut Out)?;
     println!(":: {}", file.display());
@@ -645,12 +781,35 @@ fn cmd_build(ctx: &Ctx, package: String, flags: BuildFlags, output: Option<PathB
     Ok(())
 }
 
-fn cmd_list(cfg: &Config, explicit: bool, deps: bool) -> Result<()> {
-    for i in installed(cfg)? {
-        if (explicit && i.state.reason != Reason::Explicit) || (deps && i.state.reason == Reason::Explicit) {
+struct ListFilter {
+    explicit: bool,
+    deps: bool,
+    orphans: bool,
+    binary: bool,
+    foreign: bool,
+    upgradable: bool,
+}
+
+fn cmd_list(cfg: &Config, f: ListFilter) -> Result<()> {
+    let inst = installed(cfg)?;
+    let recipes = if f.foreign || f.upgradable { Some(Recipes::load(cfg)?) } else { None };
+    let orphans: HashSet<String> = if f.orphans { nova_core::maint::orphans(&inst, false).iter().map(|i| i.key.clone()).collect() } else { HashSet::new() };
+    for i in &inst {
+        let found = recipes.as_ref().and_then(|r| r.lookup(i.name()));
+        let keep = !(f.explicit && i.state.reason != Reason::Explicit)
+            && !(f.deps && i.state.reason == Reason::Explicit)
+            && !(f.orphans && !orphans.contains(&i.key))
+            && !(f.binary && i.state.origin == nova_core::manifest::Origin::Source)
+            && !(f.foreign && found.is_some())
+            && !(f.upgradable && !found.is_some_and(|r| nova_recipe::version::compare_full(&r.full_version(), &i.manifest.full_version()).is_gt()));
+        if !keep {
             continue;
         }
-        println!("{} {}", i.name(), i.manifest.full_version());
+        match found.filter(|_| f.upgradable) {
+            Some(r) => println!("{} {} -> {}", i.name(), i.manifest.full_version(), r.full_version()),
+            None if f.binary => println!("{} {} [{}]", i.name(), i.manifest.full_version(), i.state.origin),
+            None => println!("{} {}", i.name(), i.manifest.full_version()),
+        }
     }
     Ok(())
 }
@@ -715,6 +874,12 @@ fn cmd_info(cfg: &Config, name: &str) -> Result<()> {
         if r.multilib_enabled() {
             println!("Multilib     : {}-32", r.package.name);
         }
+        if let Some(b) = &r.binary {
+            match b.version.as_deref().filter(|v| *v != r.package.version) {
+                Some(v) => println!("Binary       : upstream binary lags behind ({v}), source build only"),
+                None => println!("Binary       : upstream binary available (`--binary`)"),
+            }
+        }
         for s in &r.service {
             println!("Service      : {} (runlevel {})", s.name, s.runlevel.as_deref().unwrap_or("default"));
         }
@@ -766,12 +931,14 @@ fn cmd_verify(cfg: &Config, packages: Vec<String>) -> Result<bool> {
     Ok(ok)
 }
 
-fn cmd_history(cfg: &Config, txid: Option<u64>) -> Result<()> {
+fn cmd_history(cfg: &Config, txid: Option<u64>, limit: Option<usize>) -> Result<()> {
     if let Some(id) = txid {
         print!("{}", toml::to_string(&tx::load_record(cfg, id)?)?);
         return Ok(());
     }
-    for r in tx::history(cfg)? {
+    let all = tx::history(cfg)?;
+    let skip = limit.map_or(0, |l| all.len().saturating_sub(l));
+    for r in all.into_iter().skip(skip) {
         let summary: Vec<String> = r
             .action
             .iter()
@@ -972,15 +1139,15 @@ fn run(cli: Cli) -> Result<bool> {
     let cfg = &ctx.cfg;
     match cli.command {
         Command::Install { packages, flags, asdeps, rebuild, overwrite } => cmd_install(&ctx, packages, flags, asdeps, rebuild, overwrite)?,
-        Command::Remove { packages, cascade, nosave } => cmd_remove(&ctx, packages, cascade, nosave)?,
-        Command::Upgrade { flags, exclude } => cmd_upgrade(&ctx, flags, exclude)?,
+        Command::Remove { packages, cascade, recursive, nosave } => cmd_remove(&ctx, packages, cascade, recursive, nosave)?,
+        Command::Upgrade { flags, exclude, only } => cmd_upgrade(&ctx, flags, exclude, only)?,
         Command::Build { package, flags, output } => cmd_build(&ctx, package, flags, output)?,
-        Command::List { explicit, deps } => cmd_list(cfg, explicit, deps)?,
+        Command::List { explicit, deps, orphans, binary, foreign, upgradable } => cmd_list(cfg, ListFilter { explicit, deps, orphans, binary, foreign, upgradable })?,
         Command::Files { package } => cmd_files(cfg, &package)?,
         Command::Owns { path } => cmd_owns(cfg, &path)?,
         Command::Info { package } => cmd_info(cfg, &package)?,
         Command::Verify { packages } => return cmd_verify(cfg, packages),
-        Command::History { txid } => cmd_history(cfg, txid)?,
+        Command::History { txid, limit } => cmd_history(cfg, txid, limit)?,
         Command::Rollback { txid } => {
             let rec = tx::load_record(cfg, txid)?;
             println!(":: rolling back transaction {txid} ({})", rec.command);

@@ -145,6 +145,8 @@ pub struct PlanItem<'a> {
     pub build_deps: Vec<String>,
     /// Installed version being replaced, if any.
     pub installed: Option<String>,
+    /// Use the recipe's `[binary]` (upstream binary) instead of building.
+    pub binary: bool,
 }
 
 pub struct Planner<'a> {
@@ -158,6 +160,10 @@ pub struct Planner<'a> {
     /// Reinstall requested packages even if up to date.
     pub rebuild: bool,
     pub run_checks: bool,
+    /// `--binary` (`Some(true)`) / `--source` (`Some(false)`) for the
+    /// requested packages; `None` follows nova.toml/package.toml and the
+    /// installed origin.
+    pub binary_cli: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,6 +195,45 @@ impl<'a> Planner<'a> {
             (m.name == dep.name && dep.satisfied_by(&i.manifest.full_version().parse().unwrap_or_else(|_| Version::new(0, "0", None))))
                 || m.provides.iter().any(|p| p == &dep.name)
         })
+    }
+
+    /// Whether `f` should come from its `[binary]` section. Notes why not
+    /// when a binary was asked for but cannot be used.
+    fn wants_binary(&self, f: &Found<'a>, requested: bool, installed: Option<&Installed>, notes: &mut Vec<String>) -> bool {
+        let r = &f.entry.recipe;
+        let base = &r.package.name;
+        let want = match (requested, self.binary_cli) {
+            (true, Some(b)) => b,
+            _ => self
+                .cfg
+                .packages
+                .get(base)
+                .and_then(|p| p.binary)
+                .unwrap_or_else(|| {
+                    self.cfg.nova.binary.prefer_binary.iter().any(|p| p == base)
+                        || installed.is_some_and(|i| i.state.origin == crate::manifest::Origin::UpstreamBinary)
+                }),
+        };
+        if !want {
+            return false;
+        }
+        let pkg = f.package_name();
+        let Some(b) = &r.binary else {
+            if requested && self.binary_cli == Some(true) {
+                notes.push(format!("{pkg} has no upstream binary, building from source"));
+            }
+            return false;
+        };
+        if f.variant != Variant::Native {
+            return false;
+        }
+        if let Some(v) = &b.version {
+            if v != &r.package.version {
+                notes.push(format!("{pkg}: upstream binary is still at {v}, building {} from source", r.package.version));
+                return false;
+            }
+        }
+        true
     }
 
     /// Runtime/build dependencies of a recipe variant with `opts`.
@@ -263,7 +308,12 @@ impl<'a> Planner<'a> {
         let cli = self.cli_options.get(&pkg).or_else(|| self.cli_options.get(&found.entry.recipe.package.name)).cloned().unwrap_or_default();
         let opts = options::resolve(&found.entry.recipe, self.cfg, &cli, installed.map(|i| &i.state.options))
             .map_err(|e| Failure::Resolve(format!("{e:#}")))?;
-        let (runtime, build) = self.deps_of(&found, &opts);
+        let binary = self.wants_binary(&found, requested, installed, &mut w.notes);
+        let (runtime, build) = if binary {
+            (found.entry.recipe.binary.as_ref().map(|b| b.runtime.clone()).unwrap_or_default(), vec![])
+        } else {
+            self.deps_of(&found, &opts)
+        };
         for d in &build {
             self.visit(w, d, false, Reason::Build, true)?;
         }
@@ -280,6 +330,7 @@ impl<'a> Planner<'a> {
             runtime_deps: runtime,
             build_deps: build,
             installed: installed.map(|i| i.manifest.full_version()),
+            binary,
         });
         Ok(())
     }
@@ -329,4 +380,97 @@ pub fn reverse_deps<'a>(installed: &'a [Installed], names: &HashSet<String>) -> 
             i.manifest.dependencies.runtime.iter().any(|d| d.parse::<Dependency>().is_ok_and(|d| provided.contains(&d.name)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn entry(name: &str, runtime: &[&str], binary: Option<&str>) -> RecipeEntry {
+        let build: &[&str] = if name == "cmake" { &[] } else { &["cmake"] };
+        let bin = binary.map_or(String::new(), |b| {
+            format!("[binary]\nurl = \"https://e.org/{name}-bin.tar.gz\"\nsha256 = \"{}\"\nruntime = [\"bin-dep\"]\n{b}\n", "1".repeat(64))
+        });
+        let text = format!(
+            "[package]\nname = \"{name}\"\nversion = \"1.0\"\nrelease = 1\ndescription = \"d\"\nlicense = \"MIT\"\n\
+             [[source]]\nurl = \"https://e.org/{name}.tar.gz\"\nsha256 = \"{}\"\n[dependencies]\nruntime = {runtime:?}\nbuild = {build:?}\n\
+             [build]\nsystem = \"cmake\"\n{bin}",
+            "0".repeat(64)
+        );
+        RecipeEntry { path: format!("/r/{name}/recipe.toml").into(), dir: format!("/r/{name}").into(), recipe: nova_recipe::parse_recipe(&text).unwrap() }
+    }
+
+    fn recipes(entries: Vec<RecipeEntry>) -> Recipes {
+        Recipes {
+            sources: vec![Source { name: "t".into(), priority: 100, index: RepoIndex { root: "/r".into(), recipes: entries, failures: vec![] }, unsigned: false }],
+            problems: vec![],
+        }
+    }
+
+    fn planner<'a>(cfg: &'a Config, r: &'a Recipes, binary_cli: Option<bool>) -> Planner<'a> {
+        Planner {
+            cfg,
+            recipes: r,
+            installed: &[],
+            assume: ["glibc".to_owned()].into(),
+            cli_options: BTreeMap::new(),
+            rebuild: false,
+            run_checks: false,
+            binary_cli,
+        }
+    }
+
+    fn config() -> Config {
+        Config::load(Path::new("/nonexistent-root"), Some(Path::new("/nonexistent.toml"))).unwrap()
+    }
+
+    #[test]
+    fn dependencies_come_first() {
+        let r = recipes(vec![entry("app", &["lib"], None), entry("lib", &[], None), entry("cmake", &[], None)]);
+        let cfg = config();
+        let (items, _) = planner(&cfg, &r, None).plan(&["app".into()], Reason::Explicit).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["cmake", "lib", "app"]);
+        assert_eq!(items[2].reason, Reason::Explicit);
+        assert_eq!(items[0].reason, Reason::Build);
+        assert!(planner(&cfg, &r, None).plan(&["nope".into()], Reason::Explicit).is_err());
+    }
+
+    #[test]
+    fn binary_selection() {
+        let r = recipes(vec![entry("ff", &["gtk"], Some("")), entry("bin-dep", &[], None), entry("gtk", &[], None), entry("cmake", &[], None)]);
+        let mut cfg = config();
+
+        // --binary: [binary] runtime deps only, no build deps of its own
+        // (bin-dep is a source build and still needs cmake)
+        let (items, _) = planner(&cfg, &r, Some(true)).plan(&["ff".into()], Reason::Explicit).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["cmake", "bin-dep", "ff"]);
+        assert!(items[2].binary && !items[1].binary);
+        assert!(items[2].build_deps.is_empty() && items[2].runtime_deps == ["bin-dep"]);
+
+        // default: source
+        let (items, _) = planner(&cfg, &r, None).plan(&["ff".into()], Reason::Explicit).unwrap();
+        assert!(!items.last().unwrap().binary);
+
+        // prefer_binary, overridden by --source
+        cfg.nova.binary.prefer_binary = vec!["ff".into()];
+        assert!(planner(&cfg, &r, None).plan(&["ff".into()], Reason::Explicit).unwrap().0.last().unwrap().binary);
+        assert!(!planner(&cfg, &r, Some(false)).plan(&["ff".into()], Reason::Explicit).unwrap().0.last().unwrap().binary);
+
+        // no [binary]: source build with a note
+        let (items, notes) = planner(&cfg, &r, Some(true)).plan(&["gtk".into()], Reason::Explicit).unwrap();
+        assert!(!items[0].binary);
+        assert!(notes[0].contains("no upstream binary"), "{notes:?}");
+    }
+
+    #[test]
+    fn lagging_binary_falls_back_to_source() {
+        let r = recipes(vec![entry("ff", &[], Some("version = \"0.9\"")), entry("cmake", &[], None)]);
+        let cfg = config();
+        let (items, notes) = planner(&cfg, &r, Some(true)).plan(&["ff".into()], Reason::Explicit).unwrap();
+        assert!(!items.last().unwrap().binary);
+        assert!(notes.iter().any(|n| n.contains("still at 0.9")), "{notes:?}");
+    }
 }

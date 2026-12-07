@@ -347,7 +347,7 @@ impl WorkDir {
 }
 
 /// Run one command in bubblewrap.
-fn run_sandboxed(cmd: &Cmd, wd: &WorkDir, files_dir: Option<&Path>, toolchain: &Path, env: &BTreeMap<String, String>, log: &File) -> Result<()> {
+fn run_sandboxed(cmd: &Cmd, wd: &WorkDir, files_dir: Option<&Path>, toolchain: &Path, overlay: &[PathBuf], env: &BTreeMap<String, String>, log: &File) -> Result<()> {
     let bwrap = util::which("bwrap").context("bubblewrap (bwrap) is required for builds")?;
     let mut c = Command::new(bwrap);
     c.env_clear();
@@ -357,7 +357,16 @@ fn run_sandboxed(cmd: &Cmd, wd: &WorkDir, files_dir: Option<&Path>, toolchain: &
         c.args(["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"]);
     }
     c.args(["--die-with-parent", "--new-session", "--uid", "0", "--gid", "0"]);
-    c.arg("--ro-bind").arg(toolchain.join("usr")).arg("/usr");
+    let layers: Vec<PathBuf> = overlay.iter().map(|o| o.join("usr")).filter(|u| u.is_dir()).collect();
+    if layers.is_empty() {
+        c.arg("--ro-bind").arg(toolchain.join("usr")).arg("/usr");
+    } else {
+        c.arg("--overlay-src").arg(toolchain.join("usr"));
+        for l in &layers {
+            c.arg("--overlay-src").arg(l);
+        }
+        c.arg("--ro-overlay").arg("/usr");
+    }
     c.arg("--ro-bind").arg(toolchain.join("etc")).arg("/etc");
     for d in ["bin", "sbin", "lib", "lib64", "lib32"] {
         let host = toolchain.join(d);
@@ -442,6 +451,30 @@ pub struct BuildRequest<'a> {
     pub runtime_deps: Vec<String>,
     /// Used in the log file name (`<txid>` or `build`).
     pub tag: String,
+    /// Staged package trees laid over the toolchain's `/usr` (last on top):
+    /// SONAME rebuilds see the new library without installing it.
+    pub overlay: Vec<PathBuf>,
+    /// Package the recipe's `[binary]` instead of building (origin
+    /// `upstream-binary`).
+    pub binary: bool,
+}
+
+/// The `[binary]` section as a source (same verification rules).
+fn binary_source(b: &nova_recipe::schema::Binary) -> nova_recipe::schema::Source {
+    nova_recipe::schema::Source {
+        url: Some(b.url.clone()),
+        git: None,
+        commit: None,
+        sha256: b.sha256.clone(),
+        signature: b.signature.clone(),
+        pgp_keys: b.pgp_keys.clone(),
+        checksums_signed: b.checksums_signed.clone(),
+        filename: None,
+        extract: None,
+        dest: None,
+        allow_insecure_transport: false,
+        allow_weak_signature: b.allow_weak_signature,
+    }
 }
 
 /// Fetch, build and package. Returns the path of the `.nova` file in the cache.
@@ -476,8 +509,14 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
 
     let result = (|| -> Result<PathBuf> {
         writeln!(out, ":: {name} {full}: fetching")?;
+        let binary = match (req.binary, &r.binary) {
+            (true, Some(b)) => Some(b),
+            (true, None) => bail!("{name}: recipe has no [binary] section"),
+            (false, _) => None,
+        };
+        let binary_sources = binary.map(|b| vec![binary_source(b)]);
         let fetched = fetch::fetch_all(
-            &r.source,
+            binary_sources.as_deref().unwrap_or(&r.source),
             &FetchContext { vars: &host_vars, sources_dir: &cfg.paths.sources, keys_dir: req.keys_dir.as_deref() },
             &mut log,
         )
@@ -487,7 +526,9 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
         }
 
         // builddir: build.dir or the single top-level directory.
+        // [binary]: `install.from` paths are relative to ${srcdir}.
         let rel_builddir = match &r.build.dir {
+            _ if binary.is_some() => String::new(),
             Some(d) => host_vars.substitute(d)?,
             None => {
                 let d = extract::default_build_dir(&wd.src)?;
@@ -502,7 +543,7 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
         host_vars.set("builddir", host_builddir.display().to_string());
 
         let mut cmds = Vec::new();
-        for p in &r.patch {
+        for p in r.patch.iter().filter(|_| binary.is_none()) {
             if !condition_holds(&p.options, &req.options) {
                 continue;
             }
@@ -518,7 +559,8 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
                 net: false,
             });
         }
-        cmds.extend(plan_steps(&StepPlan {
+        if binary.is_none() {
+            cmds.extend(plan_steps(&StepPlan {
             recipe: r,
             options: &req.options,
             variant: req.variant,
@@ -526,18 +568,26 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
             run_checks: req.run_checks,
             jobs,
         })?);
+        }
         let env = base_env(cfg, r, req.variant, jobs, epoch, &sb_vars)?;
         let toolchain = cfg.nova.build.toolchain_root.clone().unwrap_or_else(|| PathBuf::from("/"));
 
         for cmd in &cmds {
             writeln!(out, ":: {name}: {:?} {}", cmd.phase, cmd.argv.join(" "))?;
             writeln!(log, "\n>>> [{:?}] (cd {}) {}", cmd.phase, cmd.cwd, cmd.argv.join(" "))?;
-            run_sandboxed(cmd, &wd, Some(&files_dir), &toolchain, &env, &log)
+            run_sandboxed(cmd, &wd, Some(&files_dir), &toolchain, &req.overlay, &env, &log)
                 .map_err(|e| fail!(Build, "{name}: {e:#}"))?;
         }
 
         writeln!(out, ":: {name}: packaging")?;
-        let origin = if r.build.system == BuildSystem::Binary { Origin::BinaryOnly } else { Origin::Source };
+        crate::tx::supersede_cached(cfg, &req.tag, &name, &full)?;
+        let origin = if binary.is_some() {
+            Origin::UpstreamBinary
+        } else if r.build.system == BuildSystem::Binary {
+            Origin::BinaryOnly
+        } else {
+            Origin::Source
+        };
         let pkg = package::create(&PackageInput {
             cfg,
             recipe: r,

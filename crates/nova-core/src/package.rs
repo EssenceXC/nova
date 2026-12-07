@@ -63,12 +63,72 @@ fn copy_into(from: &Path, to: &Path, mode: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+/// Copy a file, symlink or directory tree (modes and symlinks preserved).
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(from).with_context(|| format!("{} not found", from.display()))?;
+    if let Some(p) = to.parent() {
+        fs::create_dir_all(p)?;
+    }
+    if meta.file_type().is_symlink() {
+        let _ = fs::remove_file(to);
+        symlink(fs::read_link(from)?, to)?;
+    } else if meta.is_dir() {
+        fs::create_dir_all(to)?;
+        fs::set_permissions(to, fs::Permissions::from_mode(meta.permissions().mode() & 0o7777))?;
+        for e in fs::read_dir(from)? {
+            let e = e?;
+            copy_tree(&e.path(), &to.join(e.file_name()))?;
+        }
+    } else {
+        copy_into(from, to, Some(meta.permissions().mode() & 0o7777))?;
+    }
+    Ok(())
+}
+
+/// Step 1 for `origin = upstream-binary`: `[binary]` install/links/files.
+/// `install.from = "dir/"` copies the contents of `dir` into `to`.
+fn apply_binary(input: &PackageInput<'_>, b: &nova_recipe::schema::Binary) -> Result<()> {
+    let d = input.destdir;
+    let v = input.vars;
+    for i in &b.install {
+        let from = source_path(v, &i.from)?;
+        let to = dest_path(d, &v.substitute(&i.to)?)?;
+        if i.from.ends_with('/') {
+            fs::create_dir_all(&to)?;
+            for e in fs::read_dir(&from).with_context(|| format!("{} not found", from.display()))? {
+                let e = e?;
+                copy_tree(&e.path(), &to.join(e.file_name()))?;
+            }
+        } else {
+            copy_tree(&from, &to)?;
+        }
+    }
+    for f in &b.files {
+        let mode = f.mode.as_deref().map(parse_mode).transpose()?;
+        copy_into(&source_path(v, &f.from)?, &dest_path(d, &v.substitute(&f.to)?)?, mode.or(Some(0o644)))?;
+    }
+    for l in &b.links {
+        let link = dest_path(d, &v.substitute(&l.link)?)?;
+        if let Some(p) = link.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let _ = fs::remove_file(&link);
+        symlink(v.substitute(&l.target)?, &link)?;
+    }
+    Ok(())
+}
+
 /// Step 1: `[install]` and `[[service]]`.
 fn apply_install(input: &PackageInput<'_>) -> Result<()> {
     let r = input.recipe;
     let d = input.destdir;
     let v = input.vars;
     let i = &r.install;
+    if input.origin == Origin::UpstreamBinary {
+        apply_binary(input, r.binary.as_ref().context("upstream-binary package without [binary]")?)?;
+    }
+    let none = nova_recipe::schema::Install::default();
+    let i = if input.origin == Origin::UpstreamBinary { &none } else { i };
     for f in &i.files {
         let mode = f.mode.as_deref().map(parse_mode).transpose()?;
         copy_into(&source_path(v, &f.from)?, &dest_path(d, &v.substitute(&f.to)?)?, mode)?;
@@ -499,7 +559,8 @@ pub fn create(input: &PackageInput<'_>, log: &mut dyn Write) -> Result<PathBuf> 
     let mut all = Vec::new();
     walk(d, &mut all)?;
     check_forbidden(d, &all)?;
-    if r.build.strip {
+    // Upstream binaries are shipped as built (and possibly self-verifying).
+    if r.build.strip && input.origin != Origin::UpstreamBinary {
         strip_elves(d, &all, log)?;
     }
     compress_man(d)?;

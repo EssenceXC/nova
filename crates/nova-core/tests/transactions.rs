@@ -188,3 +188,35 @@ fn interrupted_transaction_blocks_until_recovered() {
     assert_eq!(fs::read_to_string(cfg.paths.root.join("usr/bin/hello")).unwrap(), "#!/bin/sh\necho 2.0\n");
     assert_eq!(tx::load_record(&cfg, 99).unwrap().state, TxState::Done);
 }
+
+#[test]
+fn rollback_of_same_version_rebuild_restores_the_old_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let root = cfg.paths.root.clone();
+    let first = make_package(&cfg, tmp.path(), "1.0", "build = a\n");
+    install(&cfg, &first);
+
+    // staging for build overlays
+    let stage = tmp.path().join("stage");
+    nova_core::archive::stage(&first, &stage).unwrap();
+    assert_eq!(fs::read_to_string(stage.join("usr/lib/libhello.so.1")).unwrap(), "1.0");
+    assert_eq!(fs::read_link(stage.join("usr/lib/libhello.so")).unwrap(), Path::new("libhello.so.1"));
+    assert!(fs::metadata(stage.join("usr/bin/hello")).unwrap().permissions().mode() & 0o111 != 0);
+
+    // rebuild in transaction `id`: the old cache file is kept aside first
+    let mut out = Vec::new();
+    let mut t = Tx::begin(&cfg, "test rebuild", &mut out).unwrap();
+    let id = t.id();
+    tx::supersede_cached(&cfg, &id.to_string(), "hello", "1.0-1").unwrap();
+    let second = make_package(&cfg, tmp.path().join("b").as_path(), "1.0", "build = b\n");
+    assert_eq!(first, second, "same version, same cache file name");
+    t.apply(vec![Op::Install { file: second, reason: Reason::Dependency, repo: "test".into() }]).unwrap();
+    t.finish().unwrap();
+    assert_eq!(fs::read_to_string(root.join("etc/hello.conf")).unwrap(), "build = b\n");
+
+    tx::rollback(&cfg, id, &mut Vec::new()).unwrap();
+    assert_eq!(fs::read_to_string(root.join("etc/hello.conf")).unwrap(), "build = a\n");
+    let i = Db::new(&cfg.paths.db).get("hello").unwrap().unwrap();
+    assert_eq!(i.state.reason, Reason::Explicit, "rebuilds keep the install reason");
+}

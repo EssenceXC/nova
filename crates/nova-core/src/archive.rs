@@ -60,3 +60,40 @@ pub fn for_each_payload(path: &Path, mut f: impl FnMut(&str, &mut dyn Read) -> R
     }
     Ok(())
 }
+
+/// Unpack a package into `dest` (plain files, no owners, no hooks) for use as
+/// a build overlay: dependants are rebuilt against it before anything is
+/// installed (docs/package-format.md §8).
+pub fn stage(path: &Path, dest: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = read_meta(path)?;
+    for e in &meta.files {
+        let p = crate::util::join_under(dest, &e.path)?;
+        match e.ty {
+            crate::manifest::FileType::Dir => std::fs::create_dir_all(&p)?,
+            crate::manifest::FileType::Link => {
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let _ = std::fs::remove_file(&p);
+                std::os::unix::fs::symlink(&e.data, &p).with_context(|| format!("staging {}", p.display()))?;
+            }
+            _ => {}
+        }
+    }
+    let modes: std::collections::HashMap<&str, u32> = meta.files.iter().map(|e| (e.path.as_str(), e.mode)).collect();
+    for_each_payload(path, |name, r| {
+        let Some(mode) = modes.get(name.trim_start_matches('/')).copied() else { return Ok(()) };
+        let p = crate::util::join_under(dest, name)?;
+        if p.is_dir() || std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(());
+        }
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut f = File::create(&p).with_context(|| format!("staging {}", p.display()))?;
+        std::io::copy(r, &mut f)?;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode & 0o777))?;
+        Ok(())
+    })
+}

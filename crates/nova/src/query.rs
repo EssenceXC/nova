@@ -164,6 +164,7 @@ pub(crate) fn cmd_rebuild(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags) -
         cli_options: cli_options(&recipes, &packages, &flags.options)?,
         rebuild: true,
         run_checks: !flags.nocheck && (flags.check || cfg.nova.build.run_checks),
+        binary_cli: flags.binary_choice(),
     };
     // Reason::Dependency keeps each package's current install reason.
     let (items, notes) = planner.plan(&packages, Reason::Dependency)?;
@@ -185,7 +186,7 @@ pub(crate) fn cmd_rebuild(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags) -
     if ctx.dry_run || !confirm(ctx, "Proceed?")? || !check_unsigned(&items, &flags)? {
         return Ok(());
     }
-    build_and_apply(ctx, items, &flags, &format!("nova rebuild {}", packages.join(" ")), &[])
+    build_and_apply(ctx, &recipes, items, &flags, &format!("nova rebuild {}", packages.join(" ")), &[])
 }
 
 pub(crate) fn cmd_checksum(cfg: &Config, name: &str) -> Result<()> {

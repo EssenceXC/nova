@@ -793,6 +793,33 @@ pub fn cached_package(cfg: &Config, name: &str, full_version: &str) -> PathBuf {
     cfg.paths.pkg_cache.join(package_file_name(name, full_version, "x86_64"))
 }
 
+/// Where a same-version rebuild in transaction `tag` keeps the package it
+/// replaced in the cache, so that rolling the rebuild back restores the old
+/// build (SONAME rebuilds, `nova rebuild`).
+pub fn superseded_package(cfg: &Config, tag: &str, name: &str, full_version: &str) -> PathBuf {
+    cfg.paths.pkg_cache.join("superseded").join(tag).join(package_file_name(name, full_version, "x86_64"))
+}
+
+/// Keep the cached package `name full_version` before it is rebuilt (hard
+/// link: packaging replaces the cache file by rename, so the cache keeps the
+/// old build until the new one is complete). The first one per transaction
+/// wins: it is the pre-transaction build.
+pub fn supersede_cached(cfg: &Config, tag: &str, name: &str, full_version: &str) -> Result<()> {
+    let cur = cached_package(cfg, name, full_version);
+    if !cur.is_file() {
+        return Ok(());
+    }
+    let dst = superseded_package(cfg, tag, name, full_version);
+    if dst.is_file() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst.parent().expect("has parent"))?;
+    if fs::hard_link(&cur, &dst).is_err() {
+        fs::copy(&cur, &dst).with_context(|| format!("keeping {}", cur.display()))?;
+    }
+    Ok(())
+}
+
 /// Keep the installed version of every package plus the newest
 /// `keep_versions` others; never touch files younger than `keep_days`.
 pub fn prune_cache(cfg: &Config) -> Result<()> {
@@ -813,6 +840,13 @@ pub fn prune_cache(cfg: &Config) -> Result<()> {
         by_name.entry(meta.manifest.package.name.clone()).or_default().push((p, mtime));
     }
     let max_age = Duration::from_secs(u64::from(cfg.nova.cache.keep_days) * 86400);
+    if let Ok(rd) = fs::read_dir(cfg.paths.pkg_cache.join("superseded")) {
+        for e in rd.flatten() {
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() >= max_age) {
+                let _ = util::remove_dir_all_if_exists(&e.path());
+            }
+        }
+    }
     for (_, mut files) in by_name {
         files.sort_by(|a, b| b.1.cmp(&a.1));
         let mut kept_old = 0;
@@ -950,7 +984,8 @@ pub fn rollback(cfg: &Config, txid: u64, out: &mut dyn Write) -> Result<u64> {
             }
             ActionKind::Upgrade | ActionKind::Downgrade | ActionKind::Reinstall | ActionKind::Remove => {
                 let from = a.from.clone().context("action without `from`")?;
-                let file = cached_package(cfg, &a.name, &from);
+                let old_build = superseded_package(cfg, &txid.to_string(), &a.name, &from);
+                let file = if a.kind == ActionKind::Reinstall && old_build.is_file() { old_build } else { cached_package(cfg, &a.name, &from) };
                 if !file.is_file() {
                     missing.push(format!("{} {from}", a.name));
                     continue;
@@ -1011,6 +1046,11 @@ pub fn clean_cache(cfg: &Config, all: bool, sources: bool) -> Result<(usize, u64
                 }
             }
         }
+        let sup = cfg.paths.pkg_cache.join("superseded");
+        for f in glob::glob(&format!("{}/*/*.nova", sup.display())).into_iter().flatten().flatten() {
+            remove(&f, &mut count, &mut bytes);
+        }
+        let _ = util::remove_dir_all_if_exists(&sup);
     } else {
         let before: Vec<PathBuf> = fs::read_dir(&cfg.paths.pkg_cache).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
         let sizes: HashMap<PathBuf, u64> = before.iter().filter_map(|p| Some((p.clone(), fs::metadata(p).ok()?.len()))).collect();
