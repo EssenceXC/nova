@@ -234,12 +234,22 @@ fn fixture_repository() {
 }
 
 #[test]
-fn shipped_recipes_only_miss_glibc() {
+fn shipped_recipes_only_miss_glibc_and_warn_weak_zlib_key() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
     let index = RepoIndex::load(&root).unwrap();
     assert!(index.recipes.len() >= 2);
     for d in lint_repo(&index) {
         // glibc arrives with the toolchain bootstrap (phase 3)
-        assert!(d.code == "E020" && d.message.contains("`glibc`"), "{d}");
+        let expected = (d.code == "E020" && d.message.contains("`glibc`"))
+            // zlib's upstream key is DSA-1024 + SHA-1
+            || (d.code == "W003" && d.file.as_ref().is_some_and(|f| f.ends_with("zlib/recipe.toml")));
+        assert!(expected, "{d}");
     }
+}
+
+#[test]
+fn defaults_without_tables_match_empty_tables() {
+    let r = parse_recipe(BASE).unwrap();
+    assert!(r.install.usrmerge_fixup, "usrmerge_fixup defaults to true without [install]");
+    assert!(r.build.check && r.build.parallel && r.build.strip);
 }

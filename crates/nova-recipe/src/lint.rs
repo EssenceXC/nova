@@ -335,6 +335,9 @@ impl<'a> Linter<'a> {
                 self.check_checksums_signed(&what, cs);
             }
             self.check_pgp(&what, signed, &s.pgp_keys);
+            if s.allow_weak_signature {
+                self.push("W003", format!("{what}: accepts weak (SHA-1/DSA-1024) signatures"));
+            }
         }
     }
 
@@ -594,6 +597,9 @@ impl<'a> Linter<'a> {
             self.check_checksums_signed(what, cs);
         }
         self.check_pgp(what, signed, &b.pgp_keys);
+        if b.allow_weak_signature {
+            self.push("W003", "binary: accepts weak (SHA-1/DSA-1024) signatures");
+        }
         if !signed {
             self.warn_unsigned_upstream(what, &b.url);
         }

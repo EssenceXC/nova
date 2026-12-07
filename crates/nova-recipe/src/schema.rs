@@ -111,7 +111,9 @@ pub struct Source {
     pub extract: Option<bool>,
     pub dest: Option<String>,
     #[serde(default)]
-    pub allow_insecure_transport: bool,
+    pub allow_insecure_transport: bool,    /// Accept SHA-1 / DSA-1024 signatures (old upstream keys). Lint W003.
+    #[serde(default)]
+    pub allow_weak_signature: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,7 +335,7 @@ pub struct Step {
 
 // ---------------------------------------------------------------- [install]
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Install {
     #[serde(default)]
@@ -351,6 +353,13 @@ pub struct Install {
     /// Move files from `/bin`, `/sbin`, `/lib`, … to `/usr` automatically.
     #[serde(default = "yes")]
     pub usrmerge_fixup: bool,
+}
+
+impl Default for Install {
+    /// Same values as an empty `[install]` table (`usrmerge_fixup = true`).
+    fn default() -> Self {
+        toml::from_str("").expect("empty [install] parses")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -494,6 +503,8 @@ pub struct Binary {
     pub checksums_signed: Option<ChecksumsSigned>,
     #[serde(default)]
     pub pgp_keys: Vec<String>,
+    #[serde(default)]
+    pub allow_weak_signature: bool,
     /// Defaults to `package.version`; differs while upstream lags behind.
     pub version: Option<String>,
     #[serde(default)]

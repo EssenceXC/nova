@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/nova-recipe", "crates/nova"]
+members = ["crates/nova-recipe", "crates/nova-core", "crates/nova"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,3 +18,4 @@ thiserror = "2"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 glob = "0.3"
+nova-core = { path = "crates/nova-core" }
