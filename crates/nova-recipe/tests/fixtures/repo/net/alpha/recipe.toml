@@ -1,0 +1,25 @@
+[package]
+name = "alpha"
+version = "1.0"
+release = 1
+description = "Alpha test package"
+license = "MIT"
+
+[[source]]
+url = "https://example.org/alpha-${version}.tar.gz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+signature = "https://example.org/alpha-${version}.tar.gz.asc"
+pgp_keys = ["5ED46A6721D365587791E2AA783FCD8E58BCAFBA"]
+
+[[patch]]
+file = "fix.patch"
+
+[dependencies]
+runtime = ["beta"]
+
+[build]
+system = "autotools"
+
+[update]
+provider = "none"
+reason = "test fixture"

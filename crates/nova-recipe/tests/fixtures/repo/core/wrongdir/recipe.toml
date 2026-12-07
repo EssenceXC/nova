@@ -1,0 +1,20 @@
+[package]
+name = "delta"
+version = "3.0"
+release = 1
+description = "Gamma test package"
+license = "MIT"
+
+[[source]]
+url = "https://example.org/gamma-${version}.tar.gz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[dependencies]
+runtime = ["libbeta"]
+
+[build]
+system = "make"
+
+[update]
+provider = "none"
+reason = "test fixture"

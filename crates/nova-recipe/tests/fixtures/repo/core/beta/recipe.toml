@@ -1,0 +1,26 @@
+[package]
+name = "beta"
+version = "2.0"
+release = 1
+description = "Beta test package"
+license = "MIT"
+provides = ["libbeta"]
+
+[[source]]
+url = "https://example.org/beta-${version}.tar.gz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+signature = "https://example.org/beta-${version}.tar.gz.asc"
+pgp_keys = ["3690C240CE51B4670D30AD1C38EE757D69184620"]
+
+[[patch]]
+file = "missing.patch"
+
+[dependencies]
+runtime = ["gamma", "nosuchpkg"]
+
+[build]
+system = "autotools"
+
+[update]
+provider = "none"
+reason = "test fixture"

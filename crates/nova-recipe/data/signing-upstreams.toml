@@ -1,0 +1,25 @@
+# Upstreams known to sign their releases (PGP signature on the tarball or a
+# signed checksum file). Lint W002 warns when a recipe fetches from one of these
+# prefixes (URL without scheme) but has neither `signature` nor
+# `checksums_signed`. Keep the list sorted.
+prefixes = [
+  "archive.mozilla.org/",
+  "cdn.kernel.org/",
+  "cdn.openbsd.org/",
+  "curl.se/download/",
+  "download.gnome.org/",
+  "download.kde.org/",
+  "ftp.gnu.org/",
+  "ftpmirror.gnu.org/",
+  "github.com/madler/zlib/",
+  "github.com/openssl/openssl/",
+  "github.com/tukaani-project/xz/",
+  "gnupg.org/ftp/",
+  "mirrors.kernel.org/",
+  "sourceware.org/pub/",
+  "www.kernel.org/",
+  "www.python.org/ftp/",
+  "www.sudo.ws/",
+  "xorg.freedesktop.org/",
+  "zlib.net/",
+]

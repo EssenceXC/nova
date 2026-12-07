@@ -1,0 +1,17 @@
+[package]
+name = "nova"
+description = "Favor Linux package manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "nova"
+path = "src/main.rs"
+
+[dependencies]
+nova-recipe.workspace = true
+anyhow.workspace = true
+clap.workspace = true
