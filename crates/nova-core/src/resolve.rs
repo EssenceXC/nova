@@ -90,6 +90,14 @@ impl Recipes {
             }
         }
         sources.sort_by(|a, b| b.priority.cmp(&a.priority));
+        // `--profile`: recipes are planned and built with their [profile.<x>] overrides.
+        if let Some(rp) = cfg.active_profile().and_then(|p| p.recipe_profile.as_deref()) {
+            for s in &mut sources {
+                for e in &mut s.index.recipes {
+                    e.recipe = e.recipe.with_profile(rp);
+                }
+            }
+        }
         Ok(Self { sources, problems })
     }
 
@@ -147,6 +155,8 @@ pub struct PlanItem<'a> {
     pub installed: Option<String>,
     /// Use the recipe's `[binary]` (upstream binary) instead of building.
     pub binary: bool,
+    /// Options set with `-o` for this package (persisted in the state).
+    pub cli_options: OptionSet,
 }
 
 pub struct Planner<'a> {
@@ -306,7 +316,7 @@ impl<'a> Planner<'a> {
         w.marks.insert(pkg.clone(), Mark::Visiting);
         w.stack.push(pkg.clone());
         let cli = self.cli_options.get(&pkg).or_else(|| self.cli_options.get(&found.entry.recipe.package.name)).cloned().unwrap_or_default();
-        let opts = options::resolve(&found.entry.recipe, self.cfg, &cli, installed.map(|i| &i.state.options))
+        let opts = options::resolve(&found.entry.recipe, self.cfg, &cli, installed.map(|i| &i.state.cli_options))
             .map_err(|e| Failure::Resolve(format!("{e:#}")))?;
         let binary = self.wants_binary(&found, requested, installed, &mut w.notes);
         let (runtime, build) = if binary {
@@ -331,6 +341,7 @@ impl<'a> Planner<'a> {
             build_deps: build,
             installed: installed.map(|i| i.manifest.full_version()),
             binary,
+            cli_options: cli,
         });
         Ok(())
     }

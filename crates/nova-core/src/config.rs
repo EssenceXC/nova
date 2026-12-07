@@ -187,6 +187,32 @@ pub struct NovaConfig {
     pub repo: Vec<RepoConfig>,
     #[serde(default)]
     pub local: LocalConfig,
+    /// Bootstrap profiles, selected with `--profile <name>`.
+    #[serde(default)]
+    pub profile: BTreeMap<String, ProfileConfig>,
+}
+
+/// `[profile.<name>]` of nova.toml (bootstrap, docs/bootstrap.md).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    /// Which recipe `[profile.<x>]` table applies (default: none).
+    pub recipe_profile: Option<String>,
+    /// `${chost}` and the autotools `--host`, e.g. `x86_64-favor-linux-gnu`.
+    pub chost: Option<String>,
+    /// `${build_triplet}`, the triplet of the machine running the build.
+    pub build_triplet: Option<String>,
+    /// Overrides `build.toolchain_root`.
+    pub toolchain_root: Option<PathBuf>,
+    /// Environment for every build (after the defaults, before recipe `env`).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Host paths bound read-only at the same path in the build sandbox
+    /// (the cross toolchain, the sysroot).
+    #[serde(default)]
+    pub binds: Vec<PathBuf>,
+    /// Recorded in the install DB (`stage = "temp"`: replaced later).
+    pub stage: Option<String>,
 }
 
 impl Default for NovaConfig {
@@ -261,6 +287,8 @@ pub struct Config {
     pub paths: Paths,
     /// Directory of nova.toml (package.toml is looked up next to it).
     pub config_dir: PathBuf,
+    /// `--profile`: name and settings.
+    pub profile: Option<(String, ProfileConfig)>,
 }
 
 impl Config {
@@ -275,7 +303,33 @@ impl Config {
         let config_dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
         let packages: PackageConfig = read_toml(&config_dir.join("package.toml"))?;
         let paths = Paths::new(root, &nova);
-        Ok(Self { nova, packages, paths, config_dir })
+        Ok(Self { nova, packages, paths, config_dir, profile: None })
+    }
+
+    /// Activate `[profile.<name>]` (`--profile`).
+    pub fn select_profile(&mut self, name: &str) -> Result<()> {
+        let p = self.nova.profile.get(name).cloned().ok_or_else(|| {
+            let known: Vec<&str> = self.nova.profile.keys().map(String::as_str).collect();
+            anyhow::anyhow!("no [profile.{name}] in nova.toml (defined: {})", if known.is_empty() { "none".into() } else { known.join(", ") })
+        })?;
+        if let Some(r) = &p.recipe_profile {
+            anyhow::ensure!(nova_recipe::schema::PROFILE_NAMES.contains(&r.as_str()), "profile.{name}.recipe_profile: unknown recipe profile `{r}`");
+        }
+        self.profile = Some((name.to_owned(), p));
+        Ok(())
+    }
+
+    /// Settings of the active profile, if any.
+    pub fn active_profile(&self) -> Option<&ProfileConfig> {
+        self.profile.as_ref().map(|(_, p)| p)
+    }
+
+    /// Toolchain root for builds (profile, then `build.toolchain_root`, then `/`).
+    pub fn toolchain_root(&self) -> PathBuf {
+        self.active_profile()
+            .and_then(|p| p.toolchain_root.clone())
+            .or_else(|| self.nova.build.toolchain_root.clone())
+            .unwrap_or_else(|| PathBuf::from("/"))
     }
 
     /// Effective parallel jobs.

@@ -48,10 +48,52 @@ pub(crate) fn cmd_search(cfg: &Config, pattern: &str, installed_only: bool, repo
     Ok(hits > 0)
 }
 
-pub(crate) fn cmd_recipe(cfg: &Config, name: &str, path_only: bool) -> Result<()> {
+/// Values at a dotted `path` in `v` (arrays fan out unless indexed).
+fn field_values<'a>(v: &'a toml::Value, path: &[&str], out: &mut Vec<&'a toml::Value>) {
+    let Some((head, rest)) = path.split_first() else {
+        match v {
+            toml::Value::Array(a) => out.extend(a.iter()),
+            _ => out.push(v),
+        }
+        return;
+    };
+    match v {
+        toml::Value::Table(t) => {
+            if let Some(x) = t.get(*head) {
+                field_values(x, rest, out);
+            }
+        }
+        toml::Value::Array(a) => match head.parse::<usize>() {
+            Ok(i) => {
+                if let Some(x) = a.get(i) {
+                    field_values(x, rest, out);
+                }
+            }
+            Err(_) => a.iter().for_each(|x| field_values(x, path, out)),
+        },
+        _ => {}
+    }
+}
+
+pub(crate) fn cmd_recipe(cfg: &Config, name: &str, path_only: bool, field: Option<&str>) -> Result<()> {
     let recipes = Recipes::load(cfg)?;
     let f = recipes.lookup(name).with_context(|| format!("{name}: no recipe"))?;
-    if path_only {
+    if let Some(field) = field {
+        let doc: toml::Value = toml::from_str(&fs::read_to_string(&f.entry.path)?)?;
+        let vars = Vars::for_recipe(&f.entry.recipe, &BuildEnv::default());
+        let mut vals = Vec::new();
+        field_values(&doc, &field.split('.').collect::<Vec<_>>(), &mut vals);
+        if vals.is_empty() {
+            bail!("{name}: no value at `{field}`");
+        }
+        for v in vals {
+            match v {
+                toml::Value::String(s) => println!("{}", vars.substitute(s)?),
+                toml::Value::Table(_) | toml::Value::Array(_) => print!("{}", toml::to_string(v).unwrap_or_else(|_| format!("{v}\n"))),
+                other => println!("{other}"),
+            }
+        }
+    } else if path_only {
         println!("{}", f.entry.path.display());
     } else {
         print!("{}", fs::read_to_string(&f.entry.path)?);
@@ -143,12 +185,66 @@ pub(crate) fn cmd_deps(cfg: &Config, name: &str, reverse: bool, build: bool, dep
     Ok(())
 }
 
-pub(crate) fn cmd_rebuild(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags) -> Result<()> {
+/// `names` ordered so that build and runtime dependencies (within `names`)
+/// come first; cycles keep their alphabetical order.
+fn dependency_order(recipes: &Recipes, names: &[String]) -> Vec<String> {
+    let set: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut deps: std::collections::BTreeMap<&str, BTreeSet<String>> = std::collections::BTreeMap::new();
+    for n in names {
+        let d = recipes.lookup(n).map(|f| {
+            let r = &f.entry.recipe.dependencies;
+            r.build.iter().chain(&r.runtime).map(|x| dep_name(x)).filter(|x| set.contains(x.as_str()) && x != n).collect()
+        });
+        let mut d: BTreeSet<String> = d.unwrap_or_default();
+        // <name>-32 needs <name> and the -32 variants of its deps
+        if let Some(base) = n.strip_suffix("-32") {
+            let base_deps: Vec<String> = d.iter().map(|x| format!("{x}-32")).filter(|x| set.contains(x.as_str())).collect();
+            d.retain(|_| false);
+            d.extend(base_deps);
+            if set.contains(base) {
+                d.insert(base.to_owned());
+            }
+        }
+        deps.insert(n, d);
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut done: HashSet<String> = HashSet::new();
+    while out.len() < names.len() {
+        let ready: Vec<&str> = deps.iter().filter(|(n, d)| !done.contains(**n) && d.iter().all(|x| done.contains(x))).map(|(n, _)| *n).collect();
+        let pick: Vec<&str> = if ready.is_empty() {
+            // cycle: take the first remaining one
+            deps.keys().filter(|n| !done.contains(**n)).take(1).copied().collect()
+        } else {
+            ready
+        };
+        for n in pick {
+            done.insert(n.to_owned());
+            out.push(n.to_owned());
+        }
+    }
+    out
+}
+
+pub(crate) fn cmd_rebuild(ctx: &Ctx, packages: Vec<String>, all: bool, flags: BuildFlags) -> Result<()> {
+    let cfg = &ctx.cfg;
+    let inst = installed(cfg)?;
+    let packages = if all {
+        let recipes = Recipes::load(cfg)?;
+        let names: Vec<String> = inst
+            .iter()
+            .filter(|i| i.state.origin == nova_core::manifest::Origin::Source && recipes.lookup(i.name()).is_some())
+            .map(|i| i.name().to_owned())
+            .collect();
+        for i in inst.iter().filter(|i| recipes.lookup(i.name()).is_none()) {
+            println!("note: {} has no recipe, not rebuilt", i.name());
+        }
+        dependency_order(&recipes, &names)
+    } else {
+        packages
+    };
     if packages.is_empty() {
         bail!("no packages given");
     }
-    let cfg = &ctx.cfg;
-    let inst = installed(cfg)?;
     for p in &packages {
         if !inst.iter().any(|i| i.name() == p) {
             bail!("{p} is not installed");
@@ -221,6 +317,23 @@ pub(crate) fn cmd_checksum(cfg: &Config, name: &str) -> Result<()> {
     res?;
     if !ok {
         println!(":: update sha256 in {}", f.entry.path.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_fetch(cfg: &Config, names: &[String]) -> Result<()> {
+    let recipes = Recipes::load(cfg)?;
+    for name in names {
+        let f = recipes.lookup(name).with_context(|| format!("{name}: no recipe"))?;
+        let vars = Vars::for_recipe(&f.entry.recipe, &BuildEnv::default());
+        let keys = f.source.keys_dir();
+        let ctx = nova_core::fetch::FetchContext { vars: &vars, sources_dir: &cfg.paths.sources, keys_dir: Some(&keys) };
+        for s in nova_core::fetch::fetch_all(&f.entry.recipe.source, &ctx, &mut io::stderr())? {
+            match s {
+                nova_core::fetch::Fetched::File { path, filename, .. } => println!("{}\t{filename}", path.display()),
+                other => println!("{}", other.sha256_or_commit()),
+            }
+        }
     }
     Ok(())
 }

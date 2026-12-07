@@ -105,6 +105,9 @@ pub struct BuildEnv {
     /// Multilib (i686) build: `${libdir}` = /usr/lib32, `${chost}` = i686.
     pub multilib: bool,
     pub build_triplet: String,
+    /// Target triplet override (bootstrap profiles); `x86_64-…` becomes
+    /// `i686-…` for multilib builds.
+    pub chost: Option<String>,
 }
 
 impl Default for BuildEnv {
@@ -116,6 +119,7 @@ impl Default for BuildEnv {
             jobs: 1,
             multilib: false,
             build_triplet: "x86_64-pc-linux-gnu".into(),
+            chost: None,
         }
     }
 }
@@ -164,10 +168,10 @@ impl Vars {
             .set("libdir", if env.multilib { "/usr/lib32" } else { "/usr/lib" })
             .set("sysconfdir", "/etc")
             .set("localstatedir", "/var")
-            .set(
-                "chost",
-                if env.multilib { "i686-pc-linux-gnu" } else { "x86_64-pc-linux-gnu" },
-            )
+            .set("chost", {
+                let base = env.chost.as_deref().unwrap_or("x86_64-pc-linux-gnu");
+                if env.multilib { base.replacen("x86_64", "i686", 1) } else { base.to_owned() }
+            })
             .set("jobs", env.jobs.to_string())
             .set("arch", "x86_64")
             .set("build_triplet", &env.build_triplet);
@@ -238,5 +242,28 @@ mod tests {
         assert_eq!(version_parts("6.18.4"), ["6".to_string(), "18".into(), "4".into()]);
         assert_eq!(version_parts("9.9p1"), ["9".to_string(), "9".into(), "".into()]);
         assert_eq!(version_parts("2024"), ["2024".to_string(), "".into(), "".into()]);
+    }
+
+    #[test]
+    fn profiles_and_chost() {
+        let text = format!(
+            "[package]\nname = \"m4\"\nversion = \"1.4.20\"\nrelease = 1\ndescription = \"d\"\nlicense = \"GPL-3.0-or-later\"\n\
+             [[source]]\nurl = \"https://e.org/m4.tar.xz\"\nsha256 = \"{}\"\n[dependencies]\nbuild = [\"perl\"]\n\
+             [build]\nsystem = \"autotools\"\nconfigure_args = [\"--normal\"]\n\
+             [profile.cross]\nconfigure_args = [\"--host=${{chost}}\", \"--build=${{build_triplet}}\"]\ndependencies = {{ build = [] }}\n",
+            "0".repeat(64)
+        );
+        let r = crate::parse_recipe(&text).unwrap();
+        let c = r.with_profile("cross");
+        assert_eq!(c.build.configure_args, ["--host=${chost}", "--build=${build_triplet}"]);
+        assert!(c.dependencies.build.is_empty());
+        assert_eq!(r.with_profile("temp"), r, "no such table: unchanged");
+
+        let env = BuildEnv { chost: Some("x86_64-favor-linux-gnu".into()), build_triplet: "x86_64-pc-linux-gnu".into(), ..BuildEnv::default() };
+        let v = Vars::for_recipe(&c, &env);
+        assert_eq!(v.substitute("--host=${chost} --build=${build_triplet}").unwrap(), "--host=x86_64-favor-linux-gnu --build=x86_64-pc-linux-gnu");
+        let ml = Vars::for_recipe(&c, &BuildEnv { multilib: true, ..env });
+        assert_eq!(ml.get("chost"), Some("i686-favor-linux-gnu"));
+        assert_eq!(Vars::for_recipe(&r, &BuildEnv { multilib: true, ..BuildEnv::default() }).get("chost"), Some("i686-pc-linux-gnu"));
     }
 }

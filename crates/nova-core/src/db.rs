@@ -25,8 +25,16 @@ pub struct State {
     pub reason: Reason,
     pub installed_at: toml::value::Datetime,
     pub transaction: u64,
+    /// Effective options of the installed build.
     #[serde(default)]
     pub options: BTreeMap<String, bool>,
+    /// The subset chosen with `-o`: kept across upgrades (between
+    /// package.toml and the global `[options]` in precedence).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cli_options: BTreeMap<String, bool>,
+    /// Bootstrap stage the package was built in (`temp`: to be replaced).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
     pub origin: Origin,
     #[serde(default)]
     pub pinned: bool,

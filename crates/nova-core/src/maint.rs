@@ -240,6 +240,8 @@ mod tests {
                 installed_at: "2026-01-01T00:00:00Z".parse().unwrap(),
                 transaction: 1,
                 options: Default::default(),
+                cli_options: Default::default(),
+                stage: None,
                 origin: crate::manifest::Origin::Source,
                 pinned: false,
                 repo: "t".into(),

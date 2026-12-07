@@ -270,6 +270,10 @@ pub struct Build {
     pub lto: bool,
     #[serde(default)]
     pub cflags_append: Vec<String>,
+    /// Flags (glob patterns, e.g. `-Wp,-D_FORTIFY_SOURCE=*`) dropped from the
+    /// configured CFLAGS/CXXFLAGS (glibc cannot be built with fortify).
+    #[serde(default)]
+    pub cflags_remove: Vec<String>,
     #[serde(default)]
     pub ldflags_append: Vec<String>,
     #[serde(default)]
@@ -331,6 +335,8 @@ pub struct Step {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub options: BTreeMap<String, bool>,
+    /// Only in the `-32` build (`true`) or only in the native one (`false`).
+    pub multilib: Option<bool>,
 }
 
 // ---------------------------------------------------------------- [install]
@@ -621,6 +627,42 @@ pub struct Profile {
 
 /// Profile names accepted by lint.
 pub const PROFILE_NAMES: &[&str] = &["cross", "temp"];
+
+impl Recipe {
+    /// The recipe with `[profile.<name>]` applied: present values replace the
+    /// normal ones (`steps` replace all `[[build.steps]]`). Without such a
+    /// table the recipe is unchanged.
+    pub fn with_profile(&self, name: &str) -> Recipe {
+        let mut r = self.clone();
+        let Some(p) = self.profile.get(name) else { return r };
+        let b = &mut r.build;
+        if let Some(v) = &p.configure_args {
+            b.configure_args = v.clone();
+        }
+        if let Some(v) = &p.cmake_args {
+            b.cmake_args = v.clone();
+        }
+        if let Some(v) = &p.meson_args {
+            b.meson_args = v.clone();
+        }
+        if let Some(v) = &p.make_args {
+            b.make_args = v.clone();
+        }
+        if let Some(v) = &p.install_args {
+            b.install_args = v.clone();
+        }
+        if let Some(v) = &p.env {
+            b.env = v.clone();
+        }
+        if let Some(v) = &p.steps {
+            b.steps = v.clone();
+        }
+        if let Some(d) = &p.dependencies {
+            r.dependencies = d.clone();
+        }
+        r
+    }
+}
 
 impl Recipe {
     /// Parse a recipe from TOML text (schema only, no semantic checks).

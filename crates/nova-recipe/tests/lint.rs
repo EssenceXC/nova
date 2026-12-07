@@ -234,15 +234,16 @@ fn fixture_repository() {
 }
 
 #[test]
-fn shipped_recipes_only_miss_glibc_and_warn_weak_zlib_key() {
+fn shipped_recipes_only_have_the_known_warnings() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
     let index = RepoIndex::load(&root).unwrap();
     assert!(index.recipes.len() >= 2);
     for d in lint_repo(&index) {
-        // glibc arrives with the toolchain bootstrap (phase 3)
-        let expected = (d.code == "E020" && d.message.contains("`glibc`"))
-            // zlib's upstream key is DSA-1024 + SHA-1
-            || (d.code == "W003" && d.file.as_ref().is_some_and(|f| f.ends_with("zlib/recipe.toml")));
+        // zlib (DSA-1024 + SHA-1) and gcc (DSA-1024 primary key) opt in to weak keys
+        let in_recipe = |r: &str| d.file.as_ref().is_some_and(|f| f.ends_with(format!("{r}/recipe.toml")));
+        let expected = (d.code == "W003" && (in_recipe("zlib") || in_recipe("gcc")))
+            // gcc's toolchain sanity check is a script in files/
+            || (d.code == "W020" && in_recipe("gcc"));
         assert!(expected, "{d}");
     }
 }

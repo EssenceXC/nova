@@ -220,3 +220,41 @@ fn rollback_of_same_version_rebuild_restores_the_old_build() {
     let i = Db::new(&cfg.paths.db).get("hello").unwrap().unwrap();
     assert_eq!(i.state.reason, Reason::Explicit, "rebuilds keep the install reason");
 }
+
+#[test]
+fn rollback_to_reverses_everything_after() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let root = cfg.paths.root.clone();
+    let v1 = make_package(&cfg, tmp.path(), "1.0", "setting = 1\n");
+    let v2 = make_package(&cfg, tmp.path(), "2.0", "setting = 2\n");
+    let t1 = install(&cfg, &v1);
+    install(&cfg, &v2);
+    let mut out = Vec::new();
+    let mut t = Tx::begin(&cfg, "test remove", &mut out).unwrap();
+    t.apply(vec![Op::Remove { key: "hello".into(), nosave: false }]).unwrap();
+    t.finish().unwrap();
+    assert!(!root.join("usr/bin/hello").exists());
+    assert_eq!(tx::after(&cfg, t1).unwrap().len(), 2);
+
+    // back to right after t1: v1 installed (not v2, the version the remove saw)
+    tx::rollback_to(&cfg, t1, &mut Vec::new()).unwrap();
+    let i = Db::new(&cfg.paths.db).get("hello").unwrap().unwrap();
+    assert_eq!(i.manifest.package.version, "1.0");
+    assert!(root.join("usr/bin/only-in-v1").exists());
+
+    // nothing after the newest transaction
+    let last = tx::history(&cfg).unwrap().last().unwrap().id;
+    assert!(tx::rollback_to(&cfg, last, &mut Vec::new()).is_err());
+
+    // back to before anything was installed: t1 - 1 does not exist, so use
+    // a no-op transaction as the anchor
+    let mut sink = Vec::new();
+    let mut t = Tx::begin(&cfg, "anchor", &mut sink).unwrap();
+    let anchor = t.id();
+    t.apply(vec![]).unwrap();
+    t.finish().unwrap();
+    install(&cfg, &v2);
+    tx::rollback_to(&cfg, anchor, &mut Vec::new()).unwrap();
+    assert_eq!(Db::new(&cfg.paths.db).get("hello").unwrap().unwrap().manifest.package.version, "1.0");
+}

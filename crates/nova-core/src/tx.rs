@@ -233,6 +233,8 @@ pub struct Tx<'a> {
     db: Db,
     journal: Option<Journal>,
     overwrite: Vec<glob::Pattern>,
+    /// `-o` choices per package name, recorded in the new state.
+    cli_options: BTreeMap<String, BTreeMap<String, bool>>,
     touched: BTreeSet<String>,
     post_hooks: Vec<(String, Vec<Hook>)>,
     errors: Vec<String>,
@@ -274,6 +276,7 @@ impl<'a> Tx<'a> {
             db: Db::new(&cfg.paths.db),
             journal: None,
             overwrite: vec![],
+            cli_options: BTreeMap::new(),
             touched: BTreeSet::new(),
             post_hooks: vec![],
             errors: vec![],
@@ -289,6 +292,11 @@ impl<'a> Tx<'a> {
     pub fn set_overwrite(&mut self, globs: &[String]) -> Result<()> {
         self.overwrite = globs.iter().map(|g| glob::Pattern::new(g.trim_start_matches('/'))).collect::<Result<_, _>>()?;
         Ok(())
+    }
+
+    /// Remember `-o` choices of packages installed by this transaction.
+    pub fn set_cli_options(&mut self, opts: BTreeMap<String, BTreeMap<String, bool>>) {
+        self.cli_options = opts;
     }
 
     pub fn set_state(&mut self, s: TxState) -> Result<()> {
@@ -643,7 +651,18 @@ impl<'a> Tx<'a> {
                 installed_at: util::toml_datetime_now(),
                 transaction: self.record.id,
                 options: m.options.clone(),
+                cli_options: {
+                    // Earlier choices, overridden by this transaction's, limited
+                    // to options the new build still has.
+                    let mut c = old.as_ref().map(|o| o.state.cli_options.clone()).unwrap_or_default();
+                    if let Some(now) = self.cli_options.get(&name) {
+                        c.extend(now.iter().map(|(k, v)| (k.clone(), *v)));
+                    }
+                    c.retain(|k, _| m.options.contains_key(k));
+                    c
+                },
                 origin: m.package.origin,
+                stage: self.cfg.active_profile().and_then(|p| p.stage.clone()),
                 pinned,
                 repo: repo.into(),
             },
@@ -900,6 +919,7 @@ pub fn recover(cfg: &Config, rollback_after: bool, out: &mut dyn Write) -> Resul
             db: Db::new(&cfg.paths.db),
             journal: Some(Journal::create(&cfg.paths.journal, txid)?),
             overwrite: vec![],
+            cli_options: BTreeMap::new(),
             touched: BTreeSet::new(),
             post_hooks: vec![],
             errors: vec![],
@@ -967,31 +987,36 @@ pub fn recover(cfg: &Config, rollback_after: bool, out: &mut dyn Write) -> Resul
 
 // ------------------------------------------------------------------ rollback
 
-/// Reverse transaction `txid` as a new transaction (§7.5). Returns its id.
-pub fn rollback(cfg: &Config, txid: u64, out: &mut dyn Write) -> Result<u64> {
-    let rec = load_record(cfg, txid)?;
+/// Operations that restore every package touched by `actions` (in
+/// transaction order) to its state before the first of them.
+fn restore_ops(cfg: &Config, actions: &[(u64, Action)]) -> Result<Vec<Op>> {
     let db = Db::new(&cfg.paths.db);
-    let mut ops = Vec::new();
-    let mut missing = Vec::new();
-    for a in rec.action.iter().rev() {
-        match a.kind {
-            ActionKind::Install => {
-                if let Some(i) = db.get(&a.name)? {
-                    if Some(i.manifest.full_version()) == a.to {
-                        ops.push(Op::Remove { key: i.key, nosave: false });
-                    }
+    let mut first: BTreeMap<&str, &(u64, Action)> = BTreeMap::new();
+    for ta in actions {
+        first.entry(ta.1.name.as_str()).or_insert(ta);
+    }
+    let (mut installs, mut removes, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, (txid, a)) in first {
+        let current = db.get(name)?;
+        match &a.from {
+            None => {
+                if let Some(i) = current {
+                    removes.push(Op::Remove { key: i.key, nosave: false });
                 }
             }
-            ActionKind::Upgrade | ActionKind::Downgrade | ActionKind::Reinstall | ActionKind::Remove => {
-                let from = a.from.clone().context("action without `from`")?;
-                let old_build = superseded_package(cfg, &txid.to_string(), &a.name, &from);
-                let file = if a.kind == ActionKind::Reinstall && old_build.is_file() { old_build } else { cached_package(cfg, &a.name, &from) };
+            Some(from) => {
+                let old_build = superseded_package(cfg, &txid.to_string(), name, from);
+                let rebuilt = a.kind == ActionKind::Reinstall && old_build.is_file();
+                if !rebuilt && current.as_ref().is_some_and(|i| &i.manifest.full_version() == from) && actions.iter().all(|(_, b)| b.name != name || b.kind != ActionKind::Reinstall) {
+                    continue; // already there (and never rebuilt in between)
+                }
+                let file = if rebuilt { old_build } else { cached_package(cfg, name, from) };
                 if !file.is_file() {
-                    missing.push(format!("{} {from}", a.name));
+                    missing.push(format!("{name} {from}"));
                     continue;
                 }
-                let repo = db.get(&a.name)?.map(|i| i.state.repo).unwrap_or_else(|| "local".into());
-                ops.push(Op::Install { file, reason: a.reason.unwrap_or(Reason::Explicit), repo });
+                let repo = current.map(|i| i.state.repo).unwrap_or_else(|| "local".into());
+                installs.push(Op::Install { file, reason: a.reason.unwrap_or(Reason::Explicit), repo });
             }
         }
     }
@@ -1001,7 +1026,45 @@ pub fn rollback(cfg: &Config, txid: u64, out: &mut dyn Write) -> Result<u64> {
             missing.join(", ")
         );
     }
+    installs.extend(removes);
+    Ok(installs)
+}
+
+/// Transactions that changed the system.
+fn applied(rec: &TxRecord) -> bool {
+    matches!(rec.state, TxState::Done | TxState::DoneWithErrors)
+}
+
+/// Reverse transaction `txid` as a new transaction (§7.5). Returns its id.
+pub fn rollback(cfg: &Config, txid: u64, out: &mut dyn Write) -> Result<u64> {
+    let rec = load_record(cfg, txid)?;
+    if !applied(&rec) {
+        bail!("transaction {txid} is {:?}; it did not change the system", rec.state);
+    }
+    let ops = restore_ops(cfg, &rec.action.iter().map(|a| (txid, a.clone())).collect::<Vec<_>>())?;
     let mut tx = Tx::begin(cfg, &format!("nova rollback {txid}"), out)?;
+    let id = tx.id();
+    tx.apply(ops)?;
+    tx.finish()?;
+    Ok(id)
+}
+
+/// Transactions after `txid` that `rollback_to` would reverse.
+pub fn after(cfg: &Config, txid: u64) -> Result<Vec<TxRecord>> {
+    load_record(cfg, txid)?;
+    Ok(history(cfg)?.into_iter().filter(|r| r.id > txid && applied(r)).collect())
+}
+
+/// `nova rollback --to <txid>`: return the system to its state right after
+/// `txid` by reversing every later transaction, as one new transaction.
+pub fn rollback_to(cfg: &Config, txid: u64, out: &mut dyn Write) -> Result<u64> {
+    let later = after(cfg, txid)?;
+    if later.is_empty() {
+        bail!("no transactions after {txid}");
+    }
+    let actions: Vec<(u64, Action)> = later.iter().flat_map(|r| r.action.iter().map(move |a| (r.id, a.clone()))).collect();
+    let ops = restore_ops(cfg, &actions)?;
+    let mut tx = Tx::begin(cfg, &format!("nova rollback --to {txid}"), out)?;
     let id = tx.id();
     tx.apply(ops)?;
     tx.finish()?;

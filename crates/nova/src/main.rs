@@ -71,6 +71,9 @@ struct Cli {
     /// Override parallel jobs
     #[arg(short = 'j', long, global = true)]
     jobs: Option<u32>,
+    /// Bootstrap profile from nova.toml ([profile.<name>])
+    #[arg(long, global = true, value_name = "NAME")]
+    profile: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -155,6 +158,9 @@ enum Command {
         /// Upgrade only these packages
         #[arg(long, num_args = 1..)]
         only: Vec<String>,
+        /// Also rebuild packages whose options changed in nova.toml/package.toml
+        #[arg(long)]
+        rebuild_options: bool,
     },
     /// Build into the package cache only
     Build {
@@ -185,6 +191,9 @@ enum Command {
         /// Packages with a newer recipe
         #[arg(long)]
         upgradable: bool,
+        /// Packages built by a bootstrap profile with stage = "temp"
+        #[arg(long)]
+        temp: bool,
     },
     /// Files of an installed package
     Files { package: String },
@@ -202,7 +211,13 @@ enum Command {
         limit: Option<usize>,
     },
     /// Reverse a transaction
-    Rollback { txid: u64 },
+    Rollback {
+        #[arg(required_unless_present = "to", conflicts_with = "to")]
+        txid: Option<u64>,
+        /// Undo every transaction after this one, as one transaction
+        #[arg(long, value_name = "TXID")]
+        to: Option<u64>,
+    },
     /// Finish (default) or roll back an interrupted transaction
     Recover {
         #[arg(long)]
@@ -224,8 +239,12 @@ enum Command {
     Recipe {
         package: String,
         /// Print its location only
-        #[arg(long)]
+        #[arg(long, conflicts_with = "field")]
         path: bool,
+        /// Print one value, `${var}`s substituted (e.g. `package.version`,
+        /// `source.url`, `source.0.sha256`); arrays print one line per element
+        #[arg(long, value_name = "PATH")]
+        field: Option<String>,
     },
     /// Dependency tree from the recipes
     Deps {
@@ -242,12 +261,18 @@ enum Command {
     },
     /// Rebuild and reinstall installed packages at the same version
     Rebuild {
+        #[arg(required_unless_present = "all")]
         packages: Vec<String>,
+        /// Every installed package that has a recipe, dependencies first
+        #[arg(long, conflicts_with = "packages")]
+        all: bool,
         #[command(flatten)]
         flags: BuildFlags,
     },
     /// Re-download a recipe's sources and print their sha256
     Checksum { package: String },
+    /// Download and verify a recipe's sources; print their cache paths
+    Fetch { packages: Vec<String> },
     /// Scaffold a recipe from a tarball URL
     New {
         name: String,
@@ -438,6 +463,7 @@ fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags
     let mut stdout = Out;
     let mut tx = Tx::begin(cfg, command, &mut stdout)?;
     tx.set_overwrite(overwrite)?;
+    tx.set_cli_options(items.iter().filter(|i| !i.cli_options.is_empty()).map(|i| (i.name.clone(), i.cli_options.clone())).collect());
     tx.set_state(TxState::Building)?;
     let txid = tx.id();
     let mut pending: Vec<Op> = Vec::new();
@@ -625,7 +651,7 @@ fn cmd_install(ctx: &Ctx, packages: Vec<String>, flags: BuildFlags, asdeps: bool
     build_and_apply(ctx, &recipes, items, &flags, &format!("nova install {}", names.join(" ")), &overwrite)
 }
 
-fn cmd_upgrade(ctx: &Ctx, flags: BuildFlags, exclude: Vec<String>, only: Vec<String>) -> Result<()> {
+fn cmd_upgrade(ctx: &Ctx, flags: BuildFlags, exclude: Vec<String>, only: Vec<String>, rebuild_options: bool) -> Result<()> {
     let cfg = &ctx.cfg;
     let mut stale = Vec::new();
     for r in &cfg.nova.repo {
@@ -655,8 +681,31 @@ fn cmd_upgrade(ctx: &Ctx, flags: BuildFlags, exclude: Vec<String>, only: Vec<Str
             bail!("{o} is not installed");
         }
     }
-    let names: Vec<String> = planner
-        .upgradable()
+    let mut candidates = planner.upgradable();
+    if rebuild_options {
+        // Same version, but the configured options differ from the installed build.
+        for i in &inst {
+            if candidates.iter().any(|c| c == i.name()) || i.state.pinned || i.state.origin != nova_core::manifest::Origin::Source {
+                continue;
+            }
+            let Some(f) = recipes.lookup(i.name()) else { continue };
+            if f.full_version() != i.manifest.full_version() {
+                continue;
+            }
+            let want = nova_core::options::resolve(&f.entry.recipe, cfg, &BTreeMap::new(), Some(&i.state.cli_options))?;
+            if want != i.state.options {
+                let diff: Vec<String> = want
+                    .iter()
+                    .filter(|(k, v)| i.state.options.get(*k) != Some(v))
+                    .map(|(k, v)| format!("{k}={}", if *v { "on" } else { "off" }))
+                    .collect();
+                println!(":: {}: options changed ({})", i.name(), diff.join(" "));
+                candidates.push(i.name().to_owned());
+            }
+        }
+        planner.rebuild = true;
+    }
+    let names: Vec<String> = candidates
         .into_iter()
         .filter(|n| !exclude.contains(n) && (only.is_empty() || only.contains(n)))
         .collect();
@@ -788,6 +837,7 @@ struct ListFilter {
     binary: bool,
     foreign: bool,
     upgradable: bool,
+    temp: bool,
 }
 
 fn cmd_list(cfg: &Config, f: ListFilter) -> Result<()> {
@@ -801,6 +851,7 @@ fn cmd_list(cfg: &Config, f: ListFilter) -> Result<()> {
             && !(f.orphans && !orphans.contains(&i.key))
             && !(f.binary && i.state.origin == nova_core::manifest::Origin::Source)
             && !(f.foreign && found.is_some())
+            && !(f.temp && i.state.stage.as_deref() != Some("temp"))
             && !(f.upgradable && !found.is_some_and(|r| nova_recipe::version::compare_full(&r.full_version(), &i.manifest.full_version()).is_gt()));
         if !keep {
             continue;
@@ -886,6 +937,9 @@ fn cmd_info(cfg: &Config, name: &str) -> Result<()> {
     }
     if let Some(i) = inst {
         println!("Installed    : {} ({:?}, tx {}, origin {})", i.manifest.full_version(), i.state.reason, i.state.transaction, i.state.origin);
+        if let Some(st) = &i.state.stage {
+            println!("Stage        : {st} (bootstrap)");
+        }
         if !i.manifest.sonames.provides.is_empty() {
             println!("Sonames      : {}", i.manifest.sonames.provides.join(" "));
         }
@@ -1135,37 +1189,55 @@ fn run(cli: Cli) -> Result<bool> {
     if let Some(j) = cli.jobs {
         cfg.nova.build.jobs = j;
     }
+    if let Some(p) = &cli.profile {
+        cfg.select_profile(p)?;
+    }
     let ctx = Ctx { cfg, yes: cli.yes, dry_run: cli.dry_run };
     let cfg = &ctx.cfg;
     match cli.command {
         Command::Install { packages, flags, asdeps, rebuild, overwrite } => cmd_install(&ctx, packages, flags, asdeps, rebuild, overwrite)?,
         Command::Remove { packages, cascade, recursive, nosave } => cmd_remove(&ctx, packages, cascade, recursive, nosave)?,
-        Command::Upgrade { flags, exclude, only } => cmd_upgrade(&ctx, flags, exclude, only)?,
+        Command::Upgrade { flags, exclude, only, rebuild_options } => cmd_upgrade(&ctx, flags, exclude, only, rebuild_options)?,
         Command::Build { package, flags, output } => cmd_build(&ctx, package, flags, output)?,
-        Command::List { explicit, deps, orphans, binary, foreign, upgradable } => cmd_list(cfg, ListFilter { explicit, deps, orphans, binary, foreign, upgradable })?,
+        Command::List { explicit, deps, orphans, binary, foreign, upgradable, temp } => cmd_list(cfg, ListFilter { explicit, deps, orphans, binary, foreign, upgradable, temp })?,
         Command::Files { package } => cmd_files(cfg, &package)?,
         Command::Owns { path } => cmd_owns(cfg, &path)?,
         Command::Info { package } => cmd_info(cfg, &package)?,
         Command::Verify { packages } => return cmd_verify(cfg, packages),
         Command::History { txid, limit } => cmd_history(cfg, txid, limit)?,
-        Command::Rollback { txid } => {
-            let rec = tx::load_record(cfg, txid)?;
-            println!(":: rolling back transaction {txid} ({})", rec.command);
-            if ctx.dry_run || !confirm(&ctx, "Proceed?")? {
-                return Ok(true);
+        Command::Rollback { txid, to } => {
+            if let Some(to) = to {
+                let later = tx::after(cfg, to)?;
+                println!(":: returning to the state after transaction {to}, reversing:");
+                for r in &later {
+                    println!("   {:>4}  {}", r.id, r.command);
+                }
+                if later.is_empty() || ctx.dry_run || !confirm(&ctx, "Proceed?")? {
+                    return Ok(true);
+                }
+                let id = tx::rollback_to(cfg, to, &mut Out)?;
+                println!(":: transaction {id} done");
+            } else {
+                let txid = txid.expect("clap requires txid or --to");
+                let rec = tx::load_record(cfg, txid)?;
+                println!(":: rolling back transaction {txid} ({})", rec.command);
+                if ctx.dry_run || !confirm(&ctx, "Proceed?")? {
+                    return Ok(true);
+                }
+                let id = tx::rollback(cfg, txid, &mut Out)?;
+                println!(":: transaction {id} done");
             }
-            let id = tx::rollback(cfg, txid, &mut Out)?;
-            println!(":: transaction {id} done");
         }
         Command::Recover { rollback } => {
             tx::recover(cfg, rollback, &mut Out)?;
         }
         Command::Sync => cmd_sync(cfg)?,
         Command::Search { regex, installed, repo } => return cmd_search(cfg, &regex, installed, repo.as_deref()),
-        Command::Recipe { package, path } => cmd_recipe(cfg, &package, path)?,
+        Command::Recipe { package, path, field } => cmd_recipe(cfg, &package, path, field.as_deref())?,
         Command::Deps { package, reverse, build, depth } => cmd_deps(cfg, &package, reverse, build, depth)?,
-        Command::Rebuild { packages, flags } => cmd_rebuild(&ctx, packages, flags)?,
+        Command::Rebuild { packages, all, flags } => cmd_rebuild(&ctx, packages, all, flags)?,
         Command::Checksum { package } => cmd_checksum(cfg, &package)?,
+        Command::Fetch { packages } => cmd_fetch(cfg, &packages)?,
         Command::New { name, url, system, category, dir } => cmd_new(cfg, &name, &url, system.as_deref(), &category, dir)?,
         Command::Pin { packages } => update_state(cfg, &packages, |i| i.state.pinned = true)?,
         Command::Unpin { packages } => update_state(cfg, &packages, |i| i.state.pinned = false)?,

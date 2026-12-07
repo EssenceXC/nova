@@ -229,7 +229,7 @@ pub fn plan_steps(p: &StepPlan<'_>) -> Result<Vec<Cmd>> {
         let custom: Vec<&Step> = b
             .steps
             .iter()
-            .filter(|st| st.phase == ph && condition_holds(&st.options, p.options))
+            .filter(|st| st.phase == ph && condition_holds(&st.options, p.options) && st.multilib.is_none_or(|m| m == ml))
             .collect();
         let mk = |st: &Step| -> Result<Cmd> {
             Ok(Cmd {
@@ -281,6 +281,10 @@ pub fn base_env(cfg: &Config, recipe: &Recipe, variant: Variant, jobs: u32, epoc
     if b.lto {
         cflags.push_str(" -flto=auto");
     }
+    if !b.cflags_remove.is_empty() {
+        let pats: Vec<glob::Pattern> = b.cflags_remove.iter().map(|p| glob::Pattern::new(p)).collect::<Result<_, _>>()?;
+        cflags = cflags.split_whitespace().filter(|f| !pats.iter().any(|p| p.matches(f))).collect::<Vec<_>>().join(" ");
+    }
     let cxxflags = cfg.nova.build.cxxflags.replace("${cflags}", &cflags);
     let mut ldflags = cfg.nova.build.ldflags.clone();
     for f in &b.ldflags_append {
@@ -325,6 +329,11 @@ pub fn base_env(cfg: &Config, recipe: &Recipe, variant: Variant, jobs: u32, epoc
     set("CARGO_HOME", format!("{SB_HOME}/cargo"));
     set("GOPATH", format!("{SB_HOME}/go"));
     set("GOFLAGS", "-modcacherw".into());
+    if let Some(p) = cfg.active_profile() {
+        for (k, val) in &p.env {
+            set(k, vars.substitute(val)?);
+        }
+    }
     for (k, val) in &b.env {
         set(k, vars.substitute(val)?);
     }
@@ -347,7 +356,7 @@ impl WorkDir {
 }
 
 /// Run one command in bubblewrap.
-fn run_sandboxed(cmd: &Cmd, wd: &WorkDir, files_dir: Option<&Path>, toolchain: &Path, overlay: &[PathBuf], env: &BTreeMap<String, String>, log: &File) -> Result<()> {
+fn run_sandboxed(cmd: &Cmd, wd: &WorkDir, files_dir: Option<&Path>, toolchain: &Path, overlay: &[PathBuf], binds: &[PathBuf], env: &BTreeMap<String, String>, log: &File) -> Result<()> {
     let bwrap = util::which("bwrap").context("bubblewrap (bwrap) is required for builds")?;
     let mut c = Command::new(bwrap);
     c.env_clear();
@@ -387,6 +396,10 @@ fn run_sandboxed(cmd: &Cmd, wd: &WorkDir, files_dir: Option<&Path>, toolchain: &
         c.arg("--ro-bind").arg(f).arg(SB_FILES);
     }
     c.args(["--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev"]);
+    // After /tmp etc., so that binds below those paths stay visible.
+    for b in binds {
+        c.arg("--ro-bind").arg(b).arg(b);
+    }
     c.arg("--chdir").arg(&cmd.cwd);
     c.arg("--");
     c.args(&cmd.argv);
@@ -503,7 +516,8 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
         filesdir: filesdir.display().to_string(),
         jobs,
         multilib: req.variant == Variant::Multilib,
-        build_triplet: "x86_64-pc-linux-gnu".into(),
+        build_triplet: cfg.active_profile().and_then(|p| p.build_triplet.clone()).unwrap_or_else(|| "x86_64-pc-linux-gnu".into()),
+        chost: cfg.active_profile().and_then(|p| p.chost.clone()),
     };
     let host_vars = Vars::for_recipe(r, &env_for(&wd.src, &wd.dest, &files_dir));
 
@@ -570,12 +584,13 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
         })?);
         }
         let env = base_env(cfg, r, req.variant, jobs, epoch, &sb_vars)?;
-        let toolchain = cfg.nova.build.toolchain_root.clone().unwrap_or_else(|| PathBuf::from("/"));
+        let toolchain = cfg.toolchain_root();
+        let binds: Vec<PathBuf> = cfg.active_profile().map(|p| p.binds.clone()).unwrap_or_default();
 
         for cmd in &cmds {
             writeln!(out, ":: {name}: {:?} {}", cmd.phase, cmd.argv.join(" "))?;
             writeln!(log, "\n>>> [{:?}] (cd {}) {}", cmd.phase, cmd.cwd, cmd.argv.join(" "))?;
-            run_sandboxed(cmd, &wd, Some(&files_dir), &toolchain, &req.overlay, &env, &log)
+            run_sandboxed(cmd, &wd, Some(&files_dir), &toolchain, &req.overlay, &binds, &env, &log)
                 .map_err(|e| fail!(Build, "{name}: {e:#}"))?;
         }
 
@@ -646,7 +661,7 @@ mod tests {
     }
 
     fn plan(r: &Recipe, opts: &OptionSet, variant: Variant, checks: bool) -> Vec<Cmd> {
-        let env = BuildEnv { srcdir: SB_SRC.into(), destdir: SB_DEST.into(), filesdir: SB_FILES.into(), jobs: 4, multilib: variant == Variant::Multilib, build_triplet: "x".into() };
+        let env = BuildEnv { srcdir: SB_SRC.into(), destdir: SB_DEST.into(), filesdir: SB_FILES.into(), jobs: 4, multilib: variant == Variant::Multilib, build_triplet: "x".into(), chost: None };
         let mut vars = Vars::for_recipe(r, &env);
         vars.set("builddir", "/build/src/foo-1.0");
         plan_steps(&StepPlan { recipe: r, options: opts, variant, vars: &vars, run_checks: checks, jobs: 4 }).unwrap()
@@ -688,5 +703,25 @@ mod tests {
         );
         let argv: Vec<String> = plan(&r, &OptionSet::new(), Variant::Native, false).iter().map(|c| c.argv.join(" ")).collect();
         assert_eq!(argv, ["echo 1.0", "make all", "make DESTDIR=/build/dest PREFIX=/usr install", "touch /build/dest/x"]);
+    }
+
+    #[test]
+    fn variant_conditions_and_cflags_remove() {
+        let r = recipe(
+            "cflags_remove = [\"-Wp,-D_FORTIFY_SOURCE=*\", \"-fno-plt\"]\n\
+             [[build.steps]]\nphase = \"install\"\nmultilib = true\ncmd = [\"only32\"]\n\
+             [[build.steps]]\nphase = \"install\"\nmultilib = false\ncmd = [\"only64\"]\n\
+             [multilib]\nenabled = true\n",
+            "make",
+        );
+        let argv = |v| plan(&r, &OptionSet::new(), v, false).iter().map(|c| c.argv.join(" ")).collect::<Vec<_>>();
+        assert!(argv(Variant::Native).contains(&"only64".to_owned()) && !argv(Variant::Native).contains(&"only32".to_owned()));
+        assert!(argv(Variant::Multilib).contains(&"only32".to_owned()) && !argv(Variant::Multilib).contains(&"only64".to_owned()));
+
+        let cfg = Config::load(Path::new("/nonexistent-root"), Some(Path::new("/nonexistent.toml"))).unwrap();
+        let env = base_env(&cfg, &r, Variant::Native, 1, 0, &Vars::new()).unwrap();
+        assert!(!env["CFLAGS"].contains("FORTIFY") && !env["CFLAGS"].contains("-fno-plt"), "{}", env["CFLAGS"]);
+        assert!(env["CFLAGS"].contains("-O2") && !env["CXXFLAGS"].contains("FORTIFY"));
+        assert_eq!(base_env(&cfg, &recipe("", "make"), Variant::Multilib, 1, 0, &Vars::new()).unwrap()["CC"], "gcc -m32");
     }
 }
