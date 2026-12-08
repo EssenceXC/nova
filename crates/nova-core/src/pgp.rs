@@ -71,13 +71,15 @@ impl VerificationHelper for Helper {
 /// self-signatures and subkey bindings of old upstream keys (e.g. the
 /// kernel.org checksum autosigner, 2013). Signatures over data still need
 /// collision resistance. `allow_weak` additionally accepts SHA-1 data
-/// signatures and DSA-1024 (e.g. zlib); the recipe must opt in (lint W003).
+/// signatures, DSA-1024 (e.g. zlib) and v3 signature packets (e.g.
+/// dejagnu 1.6.3); the recipe must opt in (lint W003).
 fn policy(allow_weak: bool) -> StandardPolicy<'static> {
     let mut p = StandardPolicy::new();
     p.accept_hash_property(HashAlgorithm::SHA1, openpgp::policy::HashAlgoSecurity::SecondPreImageResistance);
     if allow_weak {
         p.accept_hash(HashAlgorithm::SHA1);
         p.accept_asymmetric_algo(AsymmetricAlgorithm::DSA1024);
+        p.accept_packet_tag_version(openpgp::packet::Tag::Signature, 3);
     }
     p
 }

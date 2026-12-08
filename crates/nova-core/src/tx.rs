@@ -738,29 +738,51 @@ impl<'a> Tx<'a> {
             if t.live_only && !live {
                 continue;
             }
-            let tool = join_under(self.root(), t.argv[0].trim_start_matches('/'))?;
-            if !tool.is_file() && util::which(t.argv[0].rsplit('/').next().unwrap_or("")).is_none() {
-                continue;
+            // A daemon's control socket: without it (chroot, daemon not
+            // running) there is nothing to notify.
+            if let Some(path) = t.needs {
+                if fs::symlink_metadata(join_under(self.root(), path.trim_start_matches('/'))?).is_err() {
+                    continue;
+                }
             }
-            let mut c = if live {
-                let mut c = Command::new(t.argv[0]);
-                c.args(&t.argv[1..]);
-                c
-            } else if util::is_root_user() {
-                let mut c = Command::new("chroot");
-                c.arg(self.root()).args(t.argv);
-                c
-            } else {
-                let root = self.root().display().to_string();
-                say!(self, "note: trigger `{}` skipped (needs root for --root {root})", t.argv.join(" "));
-                continue;
-            };
+            let tool = join_under(self.root(), t.argv[0].trim_start_matches('/'))?;
             if !tool.is_file() {
                 continue;
             }
-            let ok = c.status().is_ok_and(|s| s.success());
-            if !ok {
-                say!(self, "warning: trigger `{}` failed", t.argv.join(" "));
+            // depmod & co.: once per kernel whose modules changed (and that
+            // is still installed), not for the running kernel.
+            let runs: Vec<Vec<String>> = if t.per_kernel {
+                let kvers: BTreeSet<&str> = touched
+                    .iter()
+                    .filter_map(|p| p.strip_prefix("usr/lib/modules/")?.split('/').next())
+                    .filter(|k| !k.is_empty())
+                    .collect();
+                kvers
+                    .into_iter()
+                    .filter(|k| self.root().join("usr/lib/modules").join(k).is_dir())
+                    .map(|k| t.argv.iter().map(|a| (*a).to_owned()).chain([k.to_owned()]).collect())
+                    .collect()
+            } else {
+                vec![t.argv.iter().map(|a| (*a).to_owned()).collect()]
+            };
+            for argv in runs {
+                let mut c = if live {
+                    let mut c = Command::new(&argv[0]);
+                    c.args(&argv[1..]);
+                    c
+                } else if util::is_root_user() {
+                    let mut c = Command::new("chroot");
+                    c.arg(self.root()).args(&argv);
+                    c
+                } else {
+                    let root = self.root().display().to_string();
+                    say!(self, "note: trigger `{}` skipped (needs root for --root {root})", argv.join(" "));
+                    continue;
+                };
+                let ok = c.status().is_ok_and(|s| s.success());
+                if !ok {
+                    say!(self, "warning: trigger `{}` failed", argv.join(" "));
+                }
             }
         }
         if let Some(j) = self.journal.as_mut() {
@@ -824,18 +846,22 @@ struct Trigger {
     globs: &'static [&'static str],
     argv: &'static [&'static str],
     live_only: bool,
+    /// Only run when this path exists in the root.
+    needs: Option<&'static str>,
+    /// Run once per changed `usr/lib/modules/<kver>` with `<kver>` appended.
+    per_kernel: bool,
 }
 
 /// Global triggers (docs/recipe-format.md §14).
 const TRIGGERS: &[Trigger] = &[
-    Trigger { globs: &["usr/lib/*.so*", "usr/lib32/*.so*"], argv: &["/usr/bin/ldconfig"], live_only: false },
-    Trigger { globs: &["usr/share/glib-2.0/schemas/*"], argv: &["/usr/bin/glib-compile-schemas", "/usr/share/glib-2.0/schemas"], live_only: false },
-    Trigger { globs: &["usr/share/icons/*/*"], argv: &["/usr/bin/gtk-update-icon-cache", "-q", "-t", "-f", "/usr/share/icons/hicolor"], live_only: false },
-    Trigger { globs: &["usr/share/applications/*.desktop"], argv: &["/usr/bin/update-desktop-database", "-q"], live_only: false },
-    Trigger { globs: &["usr/share/mime/packages/*"], argv: &["/usr/bin/update-mime-database", "/usr/share/mime"], live_only: false },
-    Trigger { globs: &["usr/share/fonts/**"], argv: &["/usr/bin/fc-cache", "-s"], live_only: false },
-    Trigger { globs: &["usr/lib/udev/rules.d/*"], argv: &["/usr/bin/udevadm", "control", "--reload"], live_only: true },
-    Trigger { globs: &["usr/lib/modules/*/*"], argv: &["/usr/bin/depmod", "-a"], live_only: false },
+    Trigger { globs: &["usr/lib/*.so*", "usr/lib32/*.so*"], argv: &["/usr/bin/ldconfig"], live_only: false, needs: None, per_kernel: false },
+    Trigger { globs: &["usr/share/glib-2.0/schemas/*"], argv: &["/usr/bin/glib-compile-schemas", "/usr/share/glib-2.0/schemas"], live_only: false, needs: None, per_kernel: false },
+    Trigger { globs: &["usr/share/icons/*/*"], argv: &["/usr/bin/gtk-update-icon-cache", "-q", "-t", "-f", "/usr/share/icons/hicolor"], live_only: false, needs: None, per_kernel: false },
+    Trigger { globs: &["usr/share/applications/*.desktop"], argv: &["/usr/bin/update-desktop-database", "-q"], live_only: false, needs: None, per_kernel: false },
+    Trigger { globs: &["usr/share/mime/packages/*"], argv: &["/usr/bin/update-mime-database", "/usr/share/mime"], live_only: false, needs: None, per_kernel: false },
+    Trigger { globs: &["usr/share/fonts/**"], argv: &["/usr/bin/fc-cache", "-s"], live_only: false, needs: None, per_kernel: false },
+    Trigger { globs: &["usr/lib/udev/rules.d/*"], argv: &["/usr/bin/udevadm", "control", "--reload"], live_only: true, needs: Some("/run/udev/control"), per_kernel: false },
+    Trigger { globs: &["usr/lib/modules/*/*"], argv: &["/usr/bin/depmod", "-a"], live_only: false, needs: None, per_kernel: true },
 ];
 
 // ------------------------------------------------------------------ cache

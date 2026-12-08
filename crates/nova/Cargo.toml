@@ -11,6 +11,10 @@ rust-version.workspace = true
 name = "nova"
 path = "src/main.rs"
 
+[[bin]]
+name = "nova-kernel"
+path = "src/bin/nova-kernel.rs"
+
 [dependencies]
 nova-recipe.workspace = true
 nova-core.workspace = true

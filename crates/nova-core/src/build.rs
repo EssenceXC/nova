@@ -68,6 +68,10 @@ pub struct StepPlan<'a> {
     pub vars: &'a Vars,
     pub run_checks: bool,
     pub jobs: u32,
+    /// SOURCE_DATE_EPOCH (kernel: KBUILD_BUILD_TIMESTAMP).
+    pub epoch: i64,
+    /// kernel: staged config fragments (`kernel::stage_fragments`).
+    pub kernel_fragments: &'a [String],
 }
 
 /// Compute every command of the build, in order.
@@ -98,6 +102,7 @@ pub fn plan_steps(p: &StepPlan<'_>) -> Result<Vec<Cmd>> {
     };
 
     let mut std: BTreeMap<u8, Vec<Vec<String>>> = BTreeMap::new();
+    let mut std_env = BTreeMap::new();
     let mut std_cwd = builddir.clone();
     let mut fetch_cmd: Option<Vec<String>> = None;
     let phase_idx = |ph: Phase| ph as u8;
@@ -218,11 +223,21 @@ pub fn plan_steps(p: &StepPlan<'_>) -> Result<Vec<Cmd>> {
                 &format!("--destdir={SB_DEST}"), "{}", "+",
             ]));
         }
-        BuildSystem::Kernel => bail!("build.system = \"kernel\" is implemented in phase 4 (nova-kernel)"),
+        BuildSystem::Kernel => {
+            // The kernel brings its own compiler and linker flags.
+            for k in ["CFLAGS", "CXXFLAGS", "LDFLAGS"] {
+                std_env.insert(k.to_owned(), String::new());
+            }
+            let dest = v.get("destdir").unwrap_or(SB_DEST);
+            let files = v.get("filesdir").unwrap_or(SB_FILES);
+            for (ph, argv) in crate::kernel::plan(r, dest, files, p.kernel_fragments, jobs, p.epoch)? {
+                put(ph, argv);
+            }
+        }
         BuildSystem::Binary | BuildSystem::Meta | BuildSystem::Custom => {}
     }
 
-    let base_env = BTreeMap::new();
+    let base_env = std_env;
     let mut out = Vec::new();
     if let Some(argv) = fetch_cmd {
         out.push(Cmd { phase: Phase::Prepare, argv, cwd: builddir.clone(), env: base_env.clone(), net: true });
@@ -580,15 +595,19 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
                 net: false,
             });
         }
+        let kernel = binary.is_none() && r.build.system == BuildSystem::Kernel;
+        let fragments = if kernel { crate::kernel::stage_fragments(&cfg.paths.root, r, &host_builddir)? } else { Vec::new() };
         if binary.is_none() {
             cmds.extend(plan_steps(&StepPlan {
-            recipe: r,
-            options: &req.options,
-            variant: req.variant,
-            vars: &sb_vars,
-            run_checks: req.run_checks,
-            jobs,
-        })?);
+                recipe: r,
+                options: &req.options,
+                variant: req.variant,
+                vars: &sb_vars,
+                run_checks: req.run_checks,
+                jobs,
+                epoch,
+                kernel_fragments: &fragments,
+            })?);
         }
         let env = base_env(cfg, r, req.variant, jobs, epoch, &sb_vars)?;
         let toolchain = cfg.toolchain_root();
@@ -599,6 +618,9 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
             writeln!(log, "\n>>> [{:?}] (cd {}) {}", cmd.phase, cmd.cwd, cmd.argv.join(" "))?;
             run_sandboxed(cmd, &wd, Some(&files_dir), &toolchain, &req.overlay, &binds, &env, &log)
                 .map_err(|e| fail!(Build, "{name}: {e:#}"))?;
+        }
+        if kernel {
+            crate::kernel::finish(r, &host_builddir, &wd.dest, &mut log, out).map_err(|e| fail!(Build, "{name}: {e:#}"))?;
         }
 
         writeln!(out, ":: {name}: packaging")?;
@@ -671,7 +693,7 @@ mod tests {
         let env = BuildEnv { srcdir: SB_SRC.into(), destdir: SB_DEST.into(), filesdir: SB_FILES.into(), jobs: 4, multilib: variant == Variant::Multilib, build_triplet: "x".into(), chost: None, sysroot: "/".into() };
         let mut vars = Vars::for_recipe(r, &env);
         vars.set("builddir", "/build/src/foo-1.0");
-        plan_steps(&StepPlan { recipe: r, options: opts, variant, vars: &vars, run_checks: checks, jobs: 4 }).unwrap()
+        plan_steps(&StepPlan { recipe: r, options: opts, variant, vars: &vars, run_checks: checks, jobs: 4, epoch: 0, kernel_fragments: &[] }).unwrap()
     }
 
     #[test]

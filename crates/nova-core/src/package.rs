@@ -559,8 +559,9 @@ pub fn create(input: &PackageInput<'_>, log: &mut dyn Write) -> Result<PathBuf> 
     let mut all = Vec::new();
     walk(d, &mut all)?;
     check_forbidden(d, &all)?;
-    // Upstream binaries are shipped as built (and possibly self-verifying).
-    if r.build.strip && input.origin != Origin::UpstreamBinary {
+    // Upstream binaries (also binary-only packages: firmware contains ELF
+    // files for other processors) are shipped as built.
+    if r.build.strip && input.origin == Origin::Source {
         strip_elves(d, &all, log)?;
     }
     compress_man(d)?;

@@ -233,18 +233,35 @@ fn fixture_repository() {
     assert!(cycle.message.ends_with("beta -> gamma -> beta"), "{}", cycle.message);
 }
 
+/// Favor's recipe repository: `$FAVOR_RECIPES`, else a `favor-linux`
+/// checkout next to this one.
+fn favor_recipes() -> Option<std::path::PathBuf> {
+    let p = match std::env::var_os("FAVOR_RECIPES") {
+        Some(p) => p.into(),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../favor-linux/recipes"),
+    };
+    p.join("repo.toml").is_file().then_some(p)
+}
+
 #[test]
 fn shipped_recipes_only_have_the_known_warnings() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+    let Some(root) = favor_recipes() else {
+        eprintln!("skipped: no Favor recipes (set FAVOR_RECIPES=<favor-linux>/recipes)");
+        return;
+    };
     let index = RepoIndex::load(&root).unwrap();
     assert!(index.recipes.len() >= 2);
     for d in lint_repo(&index) {
-        // zlib (DSA-1024 + SHA-1) and gcc (DSA-1024 primary key) opt in to weak keys
         let in_recipe = |r: &str| d.file.as_ref().is_some_and(|f| f.ends_with(format!("{r}/recipe.toml")));
-        // DSA-1024 upstream keys: zlib, bash, tar, file; gcc's primary key
-        let expected = (d.code == "W003" && ["zlib", "gcc", "bash", "tar", "file"].iter().any(|r| in_recipe(r)))
-            // gcc's toolchain sanity check is a script in files/
-            || (d.code == "W020" && in_recipe("gcc"));
+        // DSA-1024 upstream keys: zlib, bash, readline, tar, file, bison, intltool;
+        // gcc's primary key; dejagnu's v3 signature
+        let expected = (d.code == "W003" && ["zlib", "gcc", "bash", "readline", "tar", "file", "bison", "dejagnu", "intltool", "nghttp2", "cpio"].iter().any(|r| in_recipe(r)))
+            // scripts in files/: gcc's toolchain sanity check, tzdata's zic loop
+            || (d.code == "W020" && (in_recipe("gcc") || in_recipe("tzdata")))
+            // CPython is signed with Sigstore only, which Nova does not verify yet
+            || (d.code == "W002" && in_recipe("python"))
+            // stage 3 gettext installs only three programs; elfutils only libelf/
+            || (d.code == "W021" && (in_recipe("gettext") || in_recipe("elfutils")));
         assert!(expected, "{d}");
     }
 }

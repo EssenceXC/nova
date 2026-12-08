@@ -120,6 +120,11 @@ impl BuildFlags {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Kernel boot state: `nova kernel list`, … (runs nova-kernel)
+    Kernel {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Build and install packages (or install local .nova files)
     Install {
         packages: Vec<String>,
@@ -550,7 +555,10 @@ fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags
 
     let result = (|| -> Result<()> {
         for it in &items {
-            let needs_pending = it.build_deps.iter().any(|d| {
+            // Build and runtime deps alike: the build sees the installed
+            // system, and a library dependency is linked against (readline-32
+            // needs ncurses-32 from the same plan on disk).
+            let needs_pending = it.build_deps.iter().chain(&it.runtime_deps).any(|d| {
                 d.parse::<nova_recipe::Dependency>().is_ok_and(|d| pending_names.contains(&d.name))
             });
             if needs_pending {
@@ -1193,6 +1201,18 @@ fn run(cli: Cli) -> Result<bool> {
     if let Command::Lint { paths, strict } = cli.command {
         return cmd_lint(paths, strict);
     }
+    if let Command::Kernel { args } = &cli.command {
+        // nova-kernel sits next to nova (/usr/bin, /tools/bin).
+        let exe = std::env::current_exe()?.with_file_name("nova-kernel");
+        let args = if args.is_empty() { vec!["list".to_owned()] } else { args.clone() };
+        let st = std::process::Command::new(&exe)
+            .arg("--root")
+            .arg(&cli.root)
+            .args(&args)
+            .status()
+            .with_context(|| format!("starting {}", exe.display()))?;
+        return Ok(st.success());
+    }
     let root = std::path::absolute(&cli.root)?;
     let mut cfg = Config::load(&root, cli.config.as_deref())?;
     if let Some(j) = cli.jobs {
@@ -1200,6 +1220,13 @@ fn run(cli: Cli) -> Result<bool> {
     }
     if let Some(p) = &cli.profile {
         cfg.select_profile(p)?;
+    }
+    // A kernel whose test boot failed is reported by every command
+    // (docs/kernel-and-boot.md §4.2).
+    if let Ok(state) = nova_core::bootstate::State::load(&root) {
+        for k in state.failed() {
+            eprintln!("{}", nova_core::bootstate::failed_message(&k.kver));
+        }
     }
     let ctx = Ctx { cfg, yes: cli.yes, dry_run: cli.dry_run };
     let cfg = &ctx.cfg;
@@ -1262,7 +1289,7 @@ fn run(cli: Cli) -> Result<bool> {
         Command::CheckLibs => return cmd_check_libs(cfg),
         Command::ConfigDiff => cmd_config_diff(&ctx)?,
         Command::Doctor => return cmd_doctor(cfg),
-        Command::Lint { .. } => unreachable!(),
+        Command::Lint { .. } | Command::Kernel { .. } => unreachable!(),
     }
     Ok(true)
 }

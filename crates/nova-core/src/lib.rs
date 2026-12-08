@@ -6,12 +6,14 @@
 
 pub mod accounts;
 pub mod archive;
+pub mod bootstate;
 pub mod build;
 pub mod config;
 pub mod db;
 pub mod error;
 pub mod extract;
 pub mod fetch;
+pub mod kernel;
 pub mod maint;
 pub mod manifest;
 pub mod options;
