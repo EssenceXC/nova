@@ -258,6 +258,7 @@ impl<'a> Tx<'a> {
     }
 
     fn begin_locked(cfg: &'a Config, command: &str, out: &'a mut dyn Write, lock: Lock) -> Result<Self> {
+        ensure_skeleton(&cfg.paths.root)?;
         fs::create_dir_all(&cfg.paths.transactions)?;
         let id = next_txid(cfg)?;
         let record = TxRecord {
@@ -352,7 +353,12 @@ impl<'a> Tx<'a> {
                     Some(_) => {}
                     None => {
                         let disk = join_under(self.root(), &f.path)?;
-                        if fs::symlink_metadata(&disk).is_ok() && !self.overwrite.iter().any(|g| g.matches(&f.path)) {
+                        // An unowned symlink with exactly the packaged target is
+                        // adopted: replacing it changes nothing (the usr-merge
+                        // links bootstrap/stage1.sh creates before `filesystem`).
+                        let same_link = f.ty == FileType::Link
+                            && fs::read_link(&disk).is_ok_and(|t| t.as_os_str() == f.data.as_str());
+                        if !same_link && fs::symlink_metadata(&disk).is_ok() && !self.overwrite.iter().any(|g| g.matches(&f.path)) {
                             problems.push(format!("/{}: exists on disk and is not owned by any package (use --overwrite)", f.path));
                         }
                     }
@@ -447,7 +453,7 @@ impl<'a> Tx<'a> {
     }
 
     fn chown_allowed(&self) -> bool {
-        util::is_root_user()
+        util::is_real_root()
     }
 
     fn set_owner(&self, path: &Path, f: &FileEntry) -> Result<()> {
@@ -785,6 +791,33 @@ impl<'a> Tx<'a> {
         }
         Ok(state)
     }
+}
+
+/// Runtime directories no package may contain (package-format.md §2.4):
+/// created when missing, never changed when present.
+const SKELETON_DIRS: &[(&str, u32)] = &[
+    ("dev", 0o755), ("proc", 0o555), ("sys", 0o555), ("run", 0o755),
+    ("tmp", 0o1777), ("root", 0o750), ("home", 0o755), ("var", 0o755), ("var/tmp", 0o1777),
+];
+const SKELETON_LINKS: &[(&str, &str)] = &[("var/run", "../run"), ("var/lock", "../run/lock")];
+
+/// Create the runtime skeleton of `root` where it is missing.
+pub fn ensure_skeleton(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for (d, mode) in SKELETON_DIRS {
+        let p = root.join(d);
+        if fs::symlink_metadata(&p).is_err() {
+            fs::create_dir(&p).with_context(|| format!("creating {}", p.display()))?;
+            fs::set_permissions(&p, fs::Permissions::from_mode(*mode))?;
+        }
+    }
+    for (l, t) in SKELETON_LINKS {
+        let p = root.join(l);
+        if fs::symlink_metadata(&p).is_err() {
+            std::os::unix::fs::symlink(t, &p).with_context(|| format!("creating {}", p.display()))?;
+        }
+    }
+    Ok(())
 }
 
 struct Trigger {
@@ -1137,4 +1170,25 @@ pub fn clean_cache(cfg: &Config, all: bool, sources: bool) -> Result<(usize, u64
         }
     }
     Ok((count, bytes))
+}
+
+#[cfg(test)]
+mod skeleton_tests {
+    use super::*;
+
+    #[test]
+    fn skeleton_is_created_but_never_changed() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        fs::create_dir(r.join("home")).unwrap();
+        fs::set_permissions(r.join("home"), fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_skeleton(r).unwrap();
+        let mode = |p: &str| fs::symlink_metadata(r.join(p)).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode("tmp"), 0o1777);
+        assert_eq!(mode("var/tmp"), 0o1777);
+        assert_eq!(mode("root"), 0o750);
+        assert_eq!(mode("home"), 0o700, "existing directory untouched");
+        assert_eq!(fs::read_link(r.join("var/run")).unwrap(), Path::new("../run"));
+        ensure_skeleton(r).unwrap(); // idempotent
+    }
 }

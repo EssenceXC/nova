@@ -98,6 +98,29 @@ pub fn is_root_user() -> bool {
     rustix::process::geteuid().is_root()
 }
 
+/// Root with real privileges: euid 0 and more than a single id mapped. Under
+/// a rootless `bwrap --unshare-user --uid 0` (bootstrap stage 3 without root,
+/// docs/bootstrap.md) euid is 0 but only one id exists: there is nobody to
+/// chown to or to drop privileges to.
+pub fn is_real_root() -> bool {
+    is_root_user() && std::fs::read_to_string("/proc/self/uid_map").map_or(true, |m| mapped_ids(&m) > 1)
+}
+
+/// Number of ids covered by a `/proc/<pid>/uid_map`.
+fn mapped_ids(map: &str) -> u64 {
+    map.lines().filter_map(|l| l.split_whitespace().nth(2)?.parse::<u64>().ok()).sum()
+}
+
+#[cfg(test)]
+mod id_map_tests {
+    #[test]
+    fn mapped_ids() {
+        assert_eq!(super::mapped_ids("         0          0 4294967295\n"), 4294967295);
+        assert_eq!(super::mapped_ids("         0       1000          1\n"), 1);
+        assert_eq!(super::mapped_ids("0 1000 1\n1 100000 65536\n"), 65537);
+    }
+}
+
 /// Remove a directory tree if it exists.
 pub fn remove_dir_all_if_exists(p: &Path) -> io::Result<()> {
     match fs::remove_dir_all(p) {

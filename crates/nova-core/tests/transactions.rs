@@ -157,6 +157,28 @@ fn conflicts_are_refused_and_recorded_as_failed() {
 }
 
 #[test]
+fn identical_unowned_symlink_is_adopted_a_different_one_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let v1 = make_package(&cfg, tmp.path(), "1.0", "a\n");
+    let lib = cfg.paths.root.join("usr/lib");
+    fs::create_dir_all(&lib).unwrap();
+
+    symlink("elsewhere.so", lib.join("libhello.so")).unwrap();
+    let mut out = Vec::new();
+    let mut t = Tx::begin(&cfg, "test", &mut out).unwrap();
+    let err = t.apply(vec![Op::Install { file: v1.clone(), reason: Reason::Explicit, repo: "test".into() }]).unwrap_err();
+    assert_eq!(nova_core::exit_code(&err), 7, "{err:#}");
+    drop(t);
+
+    fs::remove_file(lib.join("libhello.so")).unwrap();
+    symlink("libhello.so.1", lib.join("libhello.so")).unwrap();
+    install(&cfg, &v1);
+    let owners = Db::new(&cfg.paths.db).owners().unwrap();
+    assert_eq!(owners.get("usr/lib/libhello.so").map(String::as_str), Some("hello"));
+}
+
+#[test]
 fn interrupted_transaction_blocks_until_recovered() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = config(tmp.path());

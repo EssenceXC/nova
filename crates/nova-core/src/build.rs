@@ -161,13 +161,18 @@ pub fn plan_steps(p: &StepPlan<'_>) -> Result<Vec<Cmd>> {
             put(Phase::Install, s(&["meson", "install", "-C", "build", "--destdir", SB_DEST]));
         }
         BuildSystem::Make => {
+            // Without configure, multilib settings are make variables
+            // (lib=lib32, CC="gcc -m32") that the install needs as well.
+            let ml_make = subs(&ml_args(|m| &m.make_args))?;
             let mut mk = vec!["make".to_owned(), format!("-j{jobs}")];
             mk.extend(subs(&b.make_args)?);
             mk.extend(subs(&opt_args(|o| &o.make_args))?);
+            mk.extend(ml_make.iter().cloned());
             put(Phase::Build, mk);
             put(Phase::Check, s(&["make", "check"]));
             let mut inst = s(&["make", &format!("DESTDIR={SB_DEST}"), "PREFIX=/usr", "install"]);
             inst.extend(subs(&b.install_args)?);
+            inst.extend(ml_make);
             put(Phase::Install, inst);
         }
         BuildSystem::Cargo => {
@@ -407,8 +412,9 @@ fn run_sandboxed(cmd: &Cmd, wd: &WorkDir, files_dir: Option<&Path>, toolchain: &
     c.envs(&cmd.env);
     c.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
 
-    if util::is_root_user() {
+    if util::is_real_root() {
         // Never build as real root: drop to the `nova` user if it exists.
+        // (A fake root in a user namespace has no other user to drop to.)
         if let Some((uid, gid)) = crate::accounts::lookup_user(Path::new("/"), "nova")? {
             use std::os::unix::process::CommandExt;
             chown_tree(&wd.root, uid, gid)?;
@@ -693,6 +699,12 @@ mod tests {
         let conf = cmds[0].argv.join(" ");
         assert!(conf.contains("--libdir=/usr/lib32") && conf.contains("--host=i686-pc-linux-gnu") && conf.ends_with("--disable-xz"), "{conf}");
         assert!(conf.contains("--build=i686-pc-linux-gnu"), "multilib is a native build: {conf}");
+
+        // make system: multilib make variables reach build and install
+        let r = recipe("make_args = [\"lib=lib\"]\n[multilib]\nenabled = true\nmake_args = [\"lib=lib32\"]\n", "make");
+        let argv: Vec<String> = plan(&r, &OptionSet::new(), Variant::Multilib, false).iter().map(|c| c.argv.join(" ")).collect();
+        assert_eq!(argv[0], "make -j4 lib=lib lib=lib32");
+        assert_eq!(argv[1], "make DESTDIR=/build/dest PREFIX=/usr install lib=lib32");
     }
 
     #[test]
