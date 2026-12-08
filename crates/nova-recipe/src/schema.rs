@@ -299,6 +299,10 @@ pub struct Build {
     pub config: Option<String>,
     /// kernel: `LOCALVERSION`, e.g. `-favor`.
     pub localversion: Option<String>,
+    /// meta: runtime dependencies installed first, in this order (toolchain
+    /// order of `base-system`); the rest follow in dependency order.
+    #[serde(default)]
+    pub order: Vec<String>,
     #[serde(default)]
     pub steps: Vec<Step>,
 }

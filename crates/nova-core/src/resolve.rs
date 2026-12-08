@@ -254,7 +254,13 @@ impl<'a> Planner<'a> {
         if self.run_checks && r.build.check {
             build.extend(r.dependencies.check.iter().cloned());
         }
-        let runtime: Vec<String> = r.dependencies.runtime.iter().cloned().chain(or).collect();
+        let mut runtime: Vec<String> = r.dependencies.runtime.iter().cloned().chain(or).collect();
+        if !r.build.order.is_empty() {
+            // Depth-first planning installs dependencies in visiting order:
+            // visit the ordered ones first.
+            let pos = |d: &String| r.build.order.iter().position(|o| d.split(['<', '>', '=']).next().unwrap_or(d).trim() == o);
+            runtime.sort_by_key(|d| pos(d).unwrap_or(usize::MAX));
+        }
         match f.variant {
             Variant::Native => (runtime, build),
             Variant::Multilib => {
@@ -434,6 +440,18 @@ mod tests {
 
     fn config() -> Config {
         Config::load(Path::new("/nonexistent-root"), Some(Path::new("/nonexistent.toml"))).unwrap()
+    }
+
+    #[test]
+    fn meta_build_order_comes_first() {
+        let text = "[package]\nname = \"base\"\nversion = \"1\"\nrelease = 1\ndescription = \"d\"\nlicense = \"MIT\"\n\
+                    [dependencies]\nruntime = [\"c\", \"a\", \"b>=1.0\"]\n[build]\nsystem = \"meta\"\norder = [\"b\", \"a\"]\n";
+        let base = RecipeEntry { path: "/r/base/recipe.toml".into(), dir: "/r/base".into(), recipe: nova_recipe::parse_recipe(text).unwrap() };
+        let r = recipes(vec![base, entry("a", &[], None), entry("b", &[], None), entry("c", &[], None), entry("cmake", &[], None)]);
+        let cfg = config();
+        let (items, _) = planner(&cfg, &r, None).plan(&["base".into()], Reason::Explicit).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["cmake", "b", "a", "c", "base"]);
     }
 
     #[test]

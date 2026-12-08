@@ -454,6 +454,17 @@ impl<'a> Linter<'a> {
         } else if b.config.is_some() || b.localversion.is_some() {
             self.push("E002", "`build.config`/`build.localversion` only apply to kernel builds");
         }
+        if !b.order.is_empty() {
+            if b.system != BuildSystem::Meta {
+                self.push("E002", "`build.order` only applies to meta recipes");
+            }
+            let deps: Vec<&str> = self.recipe.dependencies.runtime.iter().map(|d| d.split(['<', '>', '=']).next().unwrap_or(d).trim()).collect();
+            for o in &b.order {
+                if !deps.contains(&o.as_str()) {
+                    self.push("E002", &format!("build.order: `{o}` is not in dependencies.runtime"));
+                }
+            }
+        }
         if b.out_of_tree && b.system != BuildSystem::Autotools {
             self.push("E002", "`out_of_tree` only applies to autotools");
         }

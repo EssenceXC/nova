@@ -71,6 +71,31 @@ pub fn split_commit_signature(raw: &[u8]) -> Option<(Vec<u8>, String)> {
     Some((payload.into_bytes(), sig?))
 }
 
+/// Expand glob patterns in `trusted_keys` (`/etc/nova/keys/*.pub`, so that a
+/// keyring update adds or removes keys without a config change). A pattern
+/// that matches nothing is an error: it would silently trust fewer keys.
+pub fn expand_key_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for p in paths {
+        let s = p.to_string_lossy();
+        if !s.contains(['*', '?', '[']) {
+            out.push(p.clone());
+            continue;
+        }
+        let mut hits: Vec<PathBuf> = glob::glob(&s)
+            .with_context(|| format!("invalid trusted_keys pattern {s}"))?
+            .filter_map(Result::ok)
+            .filter(|f| f.is_file())
+            .collect();
+        if hits.is_empty() {
+            bail!("trusted_keys pattern {s} matches no key file (is favor-keyring installed?)");
+        }
+        hits.sort();
+        out.extend(hits);
+    }
+    Ok(out)
+}
+
 /// Read trusted OpenSSH public keys (one or more per file, `#` comments allowed).
 pub fn load_trusted_keys(files: &[PathBuf]) -> Result<Vec<PublicKey>> {
     let mut keys = Vec::new();
@@ -237,7 +262,7 @@ pub fn sync_repo(cfg: &Config, repo: &RepoConfig, out: &mut dyn Write) -> Result
             .iter()
             .map(|k| if k.is_absolute() && cfg.paths.root != Path::new("/") { cfg.paths.root.join(k.strip_prefix("/").unwrap_or(k)) } else { k.clone() })
             .collect();
-        let keys = load_trusted_keys(&key_files)?;
+        let keys = load_trusted_keys(&expand_key_files(&key_files)?)?;
         for c in &commits {
             verify_commit(&p.bare, c, &keys)?;
         }
@@ -269,6 +294,20 @@ pub fn sync_repo(cfg: &Config, repo: &RepoConfig, out: &mut dyn Write) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trusted_key_globs_expand_sorted_and_must_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keys = tmp.path().join("keys");
+        fs::create_dir(&keys).unwrap();
+        for f in ["b.pub", "a.pub", "notes.txt"] {
+            fs::write(keys.join(f), "").unwrap();
+        }
+        let plain = tmp.path().join("other.pub");
+        let got = super::expand_key_files(&[keys.join("*.pub"), plain.clone()]).unwrap();
+        assert_eq!(got, [keys.join("a.pub"), keys.join("b.pub"), plain]);
+        assert!(super::expand_key_files(&[tmp.path().join("none/*.pub")]).is_err());
+    }
+
     use super::*;
 
     #[test]

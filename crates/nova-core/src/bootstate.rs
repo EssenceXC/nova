@@ -222,6 +222,36 @@ pub fn entry_id(kver: &str) -> String {
     format!("favor-{kver}")
 }
 
+/// Size of a new GRUB environment block (`grub-editenv create`).
+pub const GRUBENV_SIZE: usize = 1024;
+const GRUBENV_HEADER: &str = "# GRUB Environment Block\n";
+
+/// Set `key=value` in a GRUB environment block (`old`, `None` for a new
+/// one): GRUB's format, a header line, `key=value` lines with `\\` and
+/// newlines escaped, `#` padding up to the block size (kept from `old`).
+pub fn grubenv_set(old: Option<&[u8]>, key: &str, value: &str) -> anyhow::Result<Vec<u8>> {
+    let size = old.map_or(GRUBENV_SIZE, |o| o.len().max(GRUBENV_SIZE));
+    let text = old.map(String::from_utf8_lossy).unwrap_or_default();
+    let mut vars: Vec<String> = text
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.contains('='))
+        .filter(|l| l.split('=').next() != Some(key))
+        .map(str::to_owned)
+        .collect();
+    vars.push(format!("{key}={}", value.replace('\\', "\\\\").replace('\n', "\\\n")));
+    let mut out = String::from(GRUBENV_HEADER);
+    for v in vars {
+        out += &v;
+        out.push('\n');
+    }
+    if out.len() > size {
+        anyhow::bail!("GRUB environment block full ({} > {size} bytes)", out.len());
+    }
+    let mut out = out.into_bytes();
+    out.resize(size, b'#');
+    Ok(out)
+}
+
 /// The warning shown in motd and by every `nova` command.
 pub fn failed_message(kver: &str) -> String {
     format!(
@@ -328,6 +358,19 @@ pub fn initramfs(root: &Path, kver: &str, fallback: bool) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn grubenv_blocks() {
+        let new = grubenv_set(None, "saved_entry", "favor-7.3.8-favor").unwrap();
+        assert_eq!(new.len(), GRUBENV_SIZE);
+        assert!(new.starts_with(b"# GRUB Environment Block\nsaved_entry=favor-7.3.8-favor\n#"));
+        let both = grubenv_set(Some(&new), "next_entry", "favor-7.4.1-favor").unwrap();
+        let replaced = grubenv_set(Some(&both), "saved_entry", "x").unwrap();
+        let text = String::from_utf8(replaced.clone()).unwrap();
+        assert!(text.starts_with("# GRUB Environment Block\nnext_entry=favor-7.4.1-favor\nsaved_entry=x\n#"), "{text}");
+        assert_eq!(replaced.len(), GRUBENV_SIZE);
+        assert!(grubenv_set(None, "k", &"v".repeat(2000)).is_err());
+    }
+
     use super::*;
 
     fn t(s: &str) -> Datetime {

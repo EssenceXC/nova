@@ -19,6 +19,9 @@ struct Cli {
     /// Operate on another root (installer, rescue); tools run chrooted
     #[arg(long, global = true, default_value = "/")]
     root: PathBuf,
+    /// Do not run grub-mkconfig (image builders that write grub.cfg themselves)
+    #[arg(long, global = true)]
+    no_grub_config: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -69,7 +72,7 @@ enum Cmd {
 fn main() -> ExitCode {
     let argv0 = std::env::args().next().unwrap_or_default();
     let cli = if Path::new(&argv0).file_name().is_some_and(|n| n == "nova-bootok") {
-        Cli { root: "/".into(), cmd: Cmd::Bootok }
+        Cli { root: "/".into(), no_grub_config: false, cmd: Cmd::Bootok }
     } else {
         Cli::parse()
     };
@@ -84,6 +87,7 @@ fn main() -> ExitCode {
 
 struct Sys<'a> {
     root: &'a Path,
+    no_grub_config: bool,
 }
 
 impl Sys<'_> {
@@ -146,6 +150,9 @@ impl Sys<'_> {
     }
 
     fn grub_config(&self) -> Result<()> {
+        if self.no_grub_config {
+            return Ok(());
+        }
         if !self.grub_ready() {
             println!("note: GRUB is not set up (no /boot/grub), menu not regenerated");
             return Ok(());
@@ -153,15 +160,17 @@ impl Sys<'_> {
         self.run(&["/usr/bin/grub-mkconfig", "-o", "/boot/grub/grub.cfg"])
     }
 
-    /// Set a grubenv variable (creates the file if needed).
+    /// Set a grubenv variable (creates the file if needed). Written here,
+    /// not with grub-editenv, which probes the device under /boot and so
+    /// fails in image builds and other sandboxes.
     fn grubenv_set(&self, key: &str, value: &str) -> Result<()> {
-        if !self.path("boot/grub").is_dir() || !self.has("/usr/bin/grub-editenv") {
+        if !self.path("boot/grub").is_dir() {
             return Ok(());
         }
-        if !self.path("boot/grub/grubenv").exists() {
-            self.run(&["/usr/bin/grub-editenv", "/boot/grub/grubenv", "create"])?;
-        }
-        self.run(&["/usr/bin/grub-editenv", "/boot/grub/grubenv", "set", &format!("{key}={value}")])
+        let p = self.path("boot/grub/grubenv");
+        let old = fs::read(&p).ok();
+        let block = bootstate::grubenv_set(old.as_deref(), key, value)?;
+        util::atomic_write(&p, &block).with_context(|| format!("writing {}", p.display()))
     }
 
     /// A grubenv variable (the file is `key=value` lines plus `#` padding).
@@ -227,7 +236,7 @@ fn running_kernel() -> Result<String> {
 }
 
 fn run(cli: &Cli) -> Result<()> {
-    let sys = Sys { root: &cli.root };
+    let sys = Sys { root: &cli.root, no_grub_config: cli.no_grub_config };
     let root = cli.root.as_path();
     match &cli.cmd {
         Cmd::Install { kver, package, good } => {
