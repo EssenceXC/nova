@@ -1,0 +1,44 @@
+[workspace]
+
+[package]
+name = "nova-updater"
+description = "Watches upstream projects and turns new versions into reviewed recipe updates"
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Proprietary"   # license not decided yet
+publish = false
+rust-version = "1.85"
+
+[dependencies]
+nova-core = { path = "../crates/nova-core" }
+nova-recipe = { path = "../crates/nova-recipe" }
+anyhow = "1"
+argon2 = { version = "0.5", features = ["std"] }
+askama = "0.14"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+getrandom = "0.3"
+hex = "0.4"
+hmac = "0.12"
+jiff = "0.2"
+rpassword = "7"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+similar = "2"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "macros", "time", "process", "io-util", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "0.9"
+ureq = { version = "3", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+strip = true
+lto = "thin"

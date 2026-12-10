@@ -71,6 +71,9 @@ struct Cli {
     /// Override parallel jobs
     #[arg(short = 'j', long, global = true)]
     jobs: Option<u32>,
+    /// Skip the btrfs snapshot for this transaction
+    #[arg(long, global = true)]
+    no_snapshot: bool,
     /// Bootstrap profile from nova.toml ([profile.<name>])
     #[arg(long, global = true, value_name = "NAME")]
     profile: Option<String>,
@@ -175,6 +178,9 @@ enum Command {
         /// Copy the .nova file into this directory
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Install missing dependencies first
+        #[arg(long)]
+        with_deps: bool,
     },
     /// List installed packages
     List {
@@ -208,6 +214,12 @@ enum Command {
     Info { package: String },
     /// Compare installed files with the DB
     Verify { packages: Vec<String> },
+    /// List files that no package owns
+    Unowned {
+        /// Directories to search
+        #[arg(default_value = "/usr")]
+        dirs: Vec<String>,
+    },
     /// List transactions, or show one
     History {
         txid: Option<u64>,
@@ -271,6 +283,9 @@ enum Command {
         /// Every installed package that has a recipe, dependencies first
         #[arg(long, conflicts_with = "packages")]
         all: bool,
+        /// With --all: leave out these packages
+        #[arg(long, value_name = "PKG", requires = "all")]
+        exclude: Vec<String>,
         #[command(flatten)]
         flags: BuildFlags,
     },
@@ -296,6 +311,16 @@ enum Command {
     },
     /// Exclude packages from upgrades
     Pin { packages: Vec<String> },
+    /// OpenRC services of installed packages
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
+    /// btrfs snapshots taken before transactions
+    Snapshot {
+        #[command(subcommand)]
+        cmd: SnapshotCmd,
+    },
     /// Include pinned packages in upgrades again
     Unpin { packages: Vec<String> },
     /// Change the install reason
@@ -323,6 +348,26 @@ enum Command {
     ConfigDiff,
     /// Sanity checks
     Doctor,
+    /// Compare recipes with the upstream versions ([update])
+    Outdated {
+        /// Recipe repository (directory with repo.toml)
+        #[arg(long, default_value = ".")]
+        recipes: PathBuf,
+        /// Only these packages
+        names: Vec<String>,
+    },
+    /// Put the newest upstream version into recipes: checksums, signatures
+    Bump {
+        /// Recipe repository (directory with repo.toml)
+        #[arg(long, default_value = ".")]
+        recipes: PathBuf,
+        /// Where sources are kept (default: cache.sources_dir)
+        #[arg(long)]
+        sources: Option<PathBuf>,
+        /// Packages, or NAME=VERSION
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
     /// Lint recipes: recipe.toml files, recipe directories or whole repositories
     Lint {
         paths: Vec<PathBuf>,
@@ -343,6 +388,129 @@ enum CacheCommand {
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// List the services with their runlevels
+    List,
+    /// Start services at boot
+    Enable {
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Instead of the runlevel the package suggests
+        #[arg(long)]
+        runlevel: Option<String>,
+    },
+    /// Do not start services at boot
+    Disable {
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Only in this runlevel (default: all)
+        #[arg(long)]
+        runlevel: Option<String>,
+    },
+}
+
+fn cmd_service(cfg: &Config, cmd: &ServiceCmd) -> Result<()> {
+    use nova_core::service;
+    let root = &cfg.paths.root;
+    let live = root == Path::new("/") && Path::new("/run/openrc/started").is_dir();
+    let running = |name: &str| live && std::fs::symlink_metadata(Path::new("/run/openrc/started").join(name)).is_ok();
+    match cmd {
+        ServiceCmd::List => {
+            println!("{:<22} {:<18} {:<9}{}", "SERVICE", "ENABLED IN", if live { "STATE" } else { "" }, "PACKAGE");
+            for s in service::list(root, &installed(cfg)?) {
+                let levels = if s.enabled.is_empty() { "-".into() } else { s.enabled.join(",") };
+                println!("{:<22} {levels:<18} {:<9}{}", s.name, if running(&s.name) { "started" } else { "" }, s.package);
+            }
+        }
+        ServiceCmd::Enable { names, runlevel } => {
+            let known = service::list(root, &installed(cfg)?);
+            for name in names {
+                let suggested = || {
+                    let s = known.iter().find(|s| &s.name == name)?;
+                    s.suggested.clone().or_else(|| {
+                        // Packages built before the manifest had runlevels.
+                        let recipes = Recipes::load(cfg).ok()?;
+                        let f = recipes.lookup(&s.package)?;
+                        f.entry.recipe.service.iter().find(|r| &r.name == name).map(|r| r.runlevel.clone().unwrap_or_else(|| "default".into()))
+                    })
+                };
+                let Some(level) = runlevel.clone().or_else(suggested) else {
+                    if !known.iter().any(|s| &s.name == name) {
+                        bail!("no installed package ships the service `{name}` (see `nova service list`); to enable it anyway pass --runlevel");
+                    }
+                    // A guess can break the boot (udev outside sysinit).
+                    bail!("the package does not say in which runlevel {name} belongs, pass --runlevel (usually `default`)");
+                };
+                if service::enable(root, name, &level)? {
+                    println!(":: {name} enabled in runlevel {level}");
+                } else {
+                    println!(":: {name} is already enabled in runlevel {level}");
+                }
+                if live && !running(name) {
+                    println!("   start it now with `rc-service {name} start`");
+                }
+            }
+        }
+        ServiceCmd::Disable { names, runlevel } => {
+            for name in names {
+                let levels = service::disable(root, name, runlevel.as_deref())?;
+                if levels.is_empty() {
+                    println!(":: {name} is not enabled");
+                } else {
+                    println!(":: {name} disabled in runlevel {}", levels.join(", "));
+                }
+                if running(name) {
+                    println!("   it is still running, stop it with `rc-service {name} stop`");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Subcommand)]
+enum SnapshotCmd {
+    /// List the snapshots
+    List,
+    /// Delete a snapshot
+    Delete { name: String },
+    /// Make a snapshot the root of the next boot (the current root is kept)
+    Restore { name: String },
+}
+
+fn cmd_snapshot(ctx: &Ctx, cmd: &SnapshotCmd) -> Result<()> {
+    use nova_core::snapshot;
+    let cfg = &ctx.cfg;
+    match cmd {
+        SnapshotCmd::List => {
+            let list = snapshot::load(&cfg.paths.root)?;
+            if list.is_empty() {
+                println!(":: no snapshots{}", snapshot::layout(cfg).err().map(|e| format!(" ({e})")).unwrap_or_default());
+            }
+            for s in list {
+                println!("{:<18} {}  {:<20} {}", s.name, s.created, s.kernel.as_deref().unwrap_or("-"), s.command);
+            }
+        }
+        SnapshotCmd::Delete { name } => {
+            let _lock = tx::Lock::acquire(cfg, true)?;
+            snapshot::delete(cfg, name)?;
+            println!(":: deleted {name}");
+        }
+        SnapshotCmd::Restore { name } => {
+            let _lock = tx::Lock::acquire(cfg, true)?;
+            println!(":: {name} replaces the root file system; /home, /var/log and the package cache stay as they are");
+            if ctx.dry_run || !confirm(ctx, "Proceed?")? {
+                return Ok(());
+            }
+            let broken = snapshot::restore(cfg, name)?;
+            println!(":: {name} is the root of the next boot, reboot now");
+            println!(":: the previous root is kept as the btrfs subvolume {broken}");
+        }
+    }
+    Ok(())
 }
 
 struct Ctx {
@@ -428,6 +596,7 @@ fn print_plan(items: &[PlanItem<'_>]) {
         let what = match &it.installed {
             None => format!("install  {} {v}", it.name),
             Some(old) if old == &v => format!("rebuild  {} {v}", it.name),
+            Some(old) if it.found.entry.recipe.package.installonly => format!("install  {} {v}, next to {old}", it.name),
             Some(old) => format!("upgrade  {} {old} -> {v}", it.name),
         };
         let opts: Vec<String> = it.options.iter().map(|(k, v)| format!("{k}={}", if *v { "on" } else { "off" })).collect();
@@ -774,6 +943,7 @@ fn cmd_remove(ctx: &Ctx, packages: Vec<String>, cascade: bool, recursive: bool, 
         }
     }
     let keys: Vec<&Installed> = inst.iter().filter(|i| names.contains(i.name()) || names.contains(&i.key)).collect();
+    tx::check_kernel_removal(cfg, keys.iter().map(|i| i.key.as_str()))?;
     println!(":: Remove ({}):", keys.len());
     for i in &keys {
         println!("   remove  {} {}", i.name(), i.manifest.full_version());
@@ -790,8 +960,30 @@ fn cmd_remove(ctx: &Ctx, packages: Vec<String>, cascade: bool, recursive: bool, 
     Ok(())
 }
 
-fn cmd_build(ctx: &Ctx, package: String, flags: BuildFlags, output: Option<PathBuf>) -> Result<()> {
+fn cmd_build(ctx: &Ctx, package: String, flags: BuildFlags, output: Option<PathBuf>, with_deps: bool) -> Result<()> {
     let cfg = &ctx.cfg;
+    if with_deps {
+        let recipes = Recipes::load(cfg)?;
+        let Some(found) = recipes.lookup(&package) else { bail!("no recipe for {package}") };
+        let planner = Planner {
+            cfg,
+            recipes: &recipes,
+            installed: &installed(cfg)?,
+            assume: cfg.assumed(&flags.assume_installed),
+            cli_options: cli_options(&recipes, std::slice::from_ref(&package), &flags.options)?,
+            rebuild: true,
+            run_checks: flags.check,
+            binary_cli: flags.binary_choice(),
+        };
+        let (items, _) = planner.plan(std::slice::from_ref(&package), Reason::Explicit)?;
+        let missing: Vec<String> = items.into_iter().map(|i| i.name).filter(|n| n != &found.package_name()).collect();
+        if !missing.is_empty() {
+            cmd_install(ctx, missing, BuildFlags { allow_unsigned: flags.allow_unsigned, assume_installed: flags.assume_installed.clone(), ..BuildFlags::default() }, true, false, vec![])?;
+            if ctx.dry_run {
+                return Ok(());
+            }
+        }
+    }
     let recipes = Recipes::load(cfg)?;
     let Some(found) = recipes.lookup(&package) else { bail!("no recipe for {package}") };
     let inst = installed(cfg)?;
@@ -973,6 +1165,7 @@ fn cmd_verify(cfg: &Config, packages: Vec<String>) -> Result<bool> {
         for f in &i.files {
             let p = util::join_under(&cfg.paths.root, &f.path)?;
             let problem = match std::fs::symlink_metadata(&p) {
+                Err(_) if nova_core::service::is_runlevel_link(f) => Some("service disabled (config)".to_owned()),
                 Err(_) => Some("missing".to_owned()),
                 Ok(m) => match f.ty {
                     FileType::Dir => (!m.is_dir()).then(|| "not a directory".to_owned()),
@@ -993,7 +1186,7 @@ fn cmd_verify(cfg: &Config, packages: Vec<String>) -> Result<bool> {
                 },
             };
             if let Some(pr) = problem {
-                let info = pr == "modified (config)";
+                let info = pr.ends_with("(config)");
                 println!("{}: /{}: {pr}", i.name(), f.path);
                 ok &= info;
             }
@@ -1162,6 +1355,85 @@ fn lint_path(path: &Path) -> Result<Vec<Diagnostic>> {
     bail!("{}: no such file or directory", path.display())
 }
 
+fn cmd_bump(dir: &Path, sources: &Path, names: &[String]) -> Result<bool> {
+    let index = RepoIndex::load(dir)?;
+    let mut ok = true;
+    for n in names {
+        let (name, version) = n.split_once('=').map_or((n.as_str(), None), |(a, b)| (a, Some(b.to_owned())));
+        let Some(e) = index.recipes.iter().find(|e| e.recipe.package.name == name) else { bail!("no recipe `{name}` in {}", dir.display()) };
+        let one = || -> Result<()> {
+            let old = &e.recipe.package.version;
+            let version = match version {
+                Some(v) => v,
+                None => match nova_core::upstream::check(&e.recipe)? {
+                    Some(f) if f.outdated => f.newest,
+                    _ => {
+                        println!(":: {name} {old} is current");
+                        return Ok(());
+                    }
+                },
+            };
+            let text = std::fs::read_to_string(&e.path)?;
+            let new = nova_core::bump::bump(&text, &version, sources, Some(&dir.join("keys/pgp")), &mut io::stdout())?;
+            util::atomic_write(&e.path, new.as_bytes())?;
+            println!(":: {name} {old} -> {version}");
+            Ok(())
+        };
+        if let Err(err) = one() {
+            ok = false;
+            eprintln!("error: {name}: {err:#}");
+        }
+    }
+    Ok(ok)
+}
+
+/// Returns false if a check failed.
+fn cmd_outdated(dir: &Path, names: &[String]) -> Result<bool> {
+    let index = RepoIndex::load(dir)?;
+    let list: Vec<_> = index.recipes.iter().filter(|e| names.is_empty() || names.contains(&e.recipe.package.name)).collect();
+    if let Some(n) = names.iter().find(|n| !list.iter().any(|e| &&e.recipe.package.name == n)) {
+        bail!("no recipe `{n}` in {}", dir.display());
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut results = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut out = Vec::new();
+                    while let Some(e) = list.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        out.push((&e.recipe.package, nova_core::upstream::check(&e.recipe)));
+                    }
+                    out
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().expect("worker")).collect::<Vec<_>>()
+    });
+    results.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    let (mut current, mut outdated, mut unchecked, mut failed) = (0, 0, 0, 0);
+    for (p, r) in results {
+        match r {
+            Ok(Some(f)) if f.outdated => {
+                outdated += 1;
+                println!("{:<28} {} -> {}", p.name, p.version, f.newest);
+            }
+            Ok(Some(f)) => {
+                current += 1;
+                if f.newest != p.version {
+                    println!("{:<28} {} (upstream lists only {})", p.name, p.version, f.newest);
+                }
+            }
+            Ok(None) => unchecked += 1,
+            Err(e) => {
+                failed += 1;
+                println!("{:<28} error: {e:#}", p.name);
+            }
+        }
+    }
+    println!(":: {outdated} outdated, {current} current, {unchecked} without [update], {failed} failed");
+    Ok(failed == 0)
+}
+
 fn cmd_lint(paths: Vec<PathBuf>, strict: bool) -> Result<bool> {
     let paths = if paths.is_empty() { vec![PathBuf::from(".")] } else { paths };
     let mut diags = Vec::new();
@@ -1185,8 +1457,8 @@ fn read_only(c: &Command) -> bool {
     matches!(
         c,
         Command::List { .. } | Command::Files { .. } | Command::Owns { .. } | Command::Info { .. } | Command::Verify { .. }
-            | Command::History { .. } | Command::Search { .. } | Command::Recipe { .. } | Command::Deps { .. }
-            | Command::CheckLibs | Command::Doctor | Command::Lint { .. }
+            | Command::Unowned { .. } | Command::History { .. } | Command::Search { .. } | Command::Recipe { .. } | Command::Deps { .. }
+            | Command::CheckLibs | Command::Doctor | Command::Lint { .. } | Command::Outdated { .. }
     )
 }
 
@@ -1197,6 +1469,9 @@ fn run(cli: Cli) -> Result<bool> {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }
+    }
+    if let Command::Outdated { recipes, names } = &cli.command {
+        return cmd_outdated(recipes, names);
     }
     if let Command::Lint { paths, strict } = cli.command {
         return cmd_lint(paths, strict);
@@ -1218,6 +1493,9 @@ fn run(cli: Cli) -> Result<bool> {
     if let Some(j) = cli.jobs {
         cfg.nova.build.jobs = j;
     }
+    if cli.no_snapshot {
+        cfg.disable_snapshots();
+    }
     if let Some(p) = &cli.profile {
         cfg.select_profile(p)?;
     }
@@ -1234,12 +1512,17 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Install { packages, flags, asdeps, rebuild, overwrite } => cmd_install(&ctx, packages, flags, asdeps, rebuild, overwrite)?,
         Command::Remove { packages, cascade, recursive, nosave } => cmd_remove(&ctx, packages, cascade, recursive, nosave)?,
         Command::Upgrade { flags, exclude, only, rebuild_options } => cmd_upgrade(&ctx, flags, exclude, only, rebuild_options)?,
-        Command::Build { package, flags, output } => cmd_build(&ctx, package, flags, output)?,
+        Command::Build { package, flags, output, with_deps } => cmd_build(&ctx, package, flags, output, with_deps)?,
         Command::List { explicit, deps, orphans, binary, foreign, upgradable, temp } => cmd_list(cfg, ListFilter { explicit, deps, orphans, binary, foreign, upgradable, temp })?,
         Command::Files { package } => cmd_files(cfg, &package)?,
         Command::Owns { path } => cmd_owns(cfg, &path)?,
         Command::Info { package } => cmd_info(cfg, &package)?,
         Command::Verify { packages } => return cmd_verify(cfg, packages),
+        Command::Unowned { dirs } => {
+            for p in nova_core::maint::unowned(&cfg.paths.root, &installed(cfg)?, &dirs)? {
+                println!("/{p}");
+            }
+        }
         Command::History { txid, limit } => cmd_history(cfg, txid, limit)?,
         Command::Rollback { txid, to } => {
             if let Some(to) = to {
@@ -1271,10 +1554,13 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Search { regex, installed, repo } => return cmd_search(cfg, &regex, installed, repo.as_deref()),
         Command::Recipe { package, path, field } => cmd_recipe(cfg, &package, path, field.as_deref())?,
         Command::Deps { package, reverse, build, depth } => cmd_deps(cfg, &package, reverse, build, depth)?,
-        Command::Rebuild { packages, all, flags } => cmd_rebuild(&ctx, packages, all, flags)?,
+        Command::Rebuild { packages, all, exclude, flags } => cmd_rebuild(&ctx, packages, all, &exclude, flags)?,
+        Command::Bump { recipes, sources, names } => return cmd_bump(&recipes, sources.as_deref().unwrap_or(&cfg.paths.sources), &names),
         Command::Checksum { package } => cmd_checksum(cfg, &package)?,
         Command::Fetch { packages } => cmd_fetch(cfg, &packages)?,
         Command::New { name, url, system, category, dir } => cmd_new(cfg, &name, &url, system.as_deref(), &category, dir)?,
+        Command::Service { cmd } => cmd_service(&ctx.cfg, &cmd)?,
+        Command::Snapshot { cmd } => cmd_snapshot(&ctx, &cmd)?,
         Command::Pin { packages } => update_state(cfg, &packages, |i| i.state.pinned = true)?,
         Command::Unpin { packages } => update_state(cfg, &packages, |i| i.state.pinned = false)?,
         Command::Mark { packages, explicit, .. } => {
@@ -1289,7 +1575,7 @@ fn run(cli: Cli) -> Result<bool> {
         Command::CheckLibs => return cmd_check_libs(cfg),
         Command::ConfigDiff => cmd_config_diff(&ctx)?,
         Command::Doctor => return cmd_doctor(cfg),
-        Command::Lint { .. } | Command::Kernel { .. } => unreachable!(),
+        Command::Lint { .. } | Command::Outdated { .. } | Command::Kernel { .. } => unreachable!(),
     }
     Ok(true)
 }

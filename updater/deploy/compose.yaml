@@ -1,0 +1,42 @@
+# docs/updater.md §10 (favor-linux). Start with: podman-compose up -d
+services:
+  updater:
+    image: nova-updater:latest
+    build: { context: ../.., dockerfile: updater/deploy/Containerfile }
+    restart: unless-stopped
+    volumes:
+      - ${DATA:?directory for the data on the host}:/data
+      - ./updater.toml:/etc/nova-updater.toml:ro
+      # Test builds. Rootless podman of a user of its own, never the socket of
+      # root: whoever can use it controls everything that user may do.
+      - ${PODMAN_SOCKET:?/run/user/UID/podman/podman.sock}:/run/podman.sock
+    environment:
+      NOVA_UPDATER_CONFIG: /etc/nova-updater.toml
+      CONTAINER_HOST: unix:///run/podman.sock
+    secrets: [signing_key]
+    healthcheck:
+      test: ["CMD", "nova-updater", "healthcheck"]
+      interval: 30s
+    expose: ["8080"]
+
+  # What everyone can reach: the same program, without key and database.
+  git-http:
+    image: nova-updater:latest
+    restart: unless-stopped
+    command: ["git-http", "/recipes.git"]
+    volumes: ["${DATA}/recipes.git:/recipes.git:ro"]
+    read_only: true
+    expose: ["8080"]
+
+  caddy:
+    image: docker.io/library/caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data"]
+
+secrets:
+  signing_key:
+    file: ${SIGNING_KEY:?private key file, mode 0400}
+
+volumes:
+  caddy-data:

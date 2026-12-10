@@ -65,6 +65,7 @@ fn list_archive(path: &Path, filename: &str) -> Result<Vec<String>> {
         sha256: String::new(),
         extract: true,
         dest: String::new(),
+        signer: None,
     };
     crate::extract::extract(&src, &tmp)?;
     let mut out = Vec::new();

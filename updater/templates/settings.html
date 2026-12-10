@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+<h2>Change the password</h2>
+<form method="post" action="/settings/password" class="stack">
+  <input type="hidden" name="csrf" value="{{ page.csrf }}">
+  <label>Current password <input name="old" type="password" autocomplete="current-password" required></label>
+  <label>New password, at least {{ min }} characters <input name="new" type="password" autocomplete="new-password" minlength="{{ min }}" required></label>
+  <label>New password again <input name="again" type="password" autocomplete="new-password" required></label>
+  <label>Code from the authenticator app <input name="code" autocomplete="one-time-code" inputmode="numeric" required></label>
+  <button class="primary">Change it and log out everywhere</button>
+</form>
+<h2>Sessions</h2>
+<form method="post" action="/settings/sessions" class="actions"><input type="hidden" name="csrf" value="{{ page.csrf }}"><button>Log out everywhere</button></form>
+<h2>Server</h2>
+<dl class="facts">{% for f in facts %}<dt>{{ f.0 }}</dt><dd>{{ f.1 }}</dd>{% endfor %}</dl>
+<p class="hint">A new authenticator app or new recovery codes: <code>nova-updater admin init</code> on the server. Everything else is in updater.toml.</p>
+{% endblock %}

@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}{{ what }}{% endblock %}
+{% block content %}
+<h1>{{ what }}</h1>
+<p>{{ message }}</p>
+{% if let Some(b) = back %}<p><a href="{{ b }}">Back</a></p>{% endif %}
+{% endblock %}

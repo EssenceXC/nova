@@ -44,7 +44,9 @@ pub struct State {
 /// One installed package.
 #[derive(Debug, Clone)]
 pub struct Installed {
-    /// Directory name: `<name>` or `<name>@<version>` for installonly packages.
+    /// Directory name: `<name>` or `<name>@<version>` for installonly packages
+    /// (without the release: a new release of the same version has the same
+    /// files and replaces it).
     pub key: String,
     pub manifest: Manifest,
     pub files: Vec<FileEntry>,
@@ -62,9 +64,13 @@ impl Installed {
     }
 }
 
+pub fn installonly_key(name: &str, version: &str) -> String {
+    format!("{name}@{version}")
+}
+
 /// DB key of a package.
 pub fn key_for(m: &Manifest) -> String {
-    if m.package.installonly { format!("{}@{}", m.package.name, m.full_version()) } else { m.package.name.clone() }
+    if m.package.installonly { installonly_key(&m.package.name, &m.package.version) } else { m.package.name.clone() }
 }
 
 #[derive(Debug, Clone)]

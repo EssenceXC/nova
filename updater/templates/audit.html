@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Audit log{% endblock %}
+{% block content %}
+<h1>Audit log</h1>
+<nav class="tabs"><a href="/audit"{% if action.is_empty() %} aria-current="page"{% endif %}>All</a>{% for a in actions %}<a href="/audit?action={{ a }}"{% if *a == action %} aria-current="page"{% endif %}>{{ a }}</a>{% endfor %}</nav>
+<div class="scroll"><table><thead><tr><th>Time</th><th>Who</th><th>What</th><th>Details</th><th>Address</th></tr></thead><tbody>
+{% for r in rows %}<tr><td class="num">{{ r.0 }}</td><td>{{ r.1.actor }}</td><td>{{ r.1.action }}</td><td class="wrap">{% if let Some(p) = r.1.proposal_id %}<a href="/proposals/{{ p }}">#{{ p }}</a> {% endif %}{{ r.1.details }}</td><td>{% if let Some(i) = r.1.ip %}{{ i }}{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>
+{% endblock %}

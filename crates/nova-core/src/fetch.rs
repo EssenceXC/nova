@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::fail;
 use crate::pgp;
+use crate::extract;
 use crate::util::{sha256_file, tmp_sibling};
 
 /// A source ready for extraction.
@@ -26,6 +27,8 @@ pub enum Fetched {
         sha256: String,
         extract: bool,
         dest: String,
+        /// Who signed it, or its checksum file. `None`: no signature in the recipe.
+        signer: Option<String>,
     },
     Git {
         /// Bare mirror in `<sources>/git/<hash of url>`
@@ -62,8 +65,42 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
+/// Seconds before each further attempt after a temporary error.
+const RETRY_DELAYS: &[u64] = &[2, 10, 30, 60];
+
+/// Worth another try: the network or the server failed, not the request.
+pub fn temporary(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| match c.downcast_ref::<ureq::Error>() {
+        Some(ureq::Error::StatusCode(s)) => *s >= 500 || *s == 429,
+        Some(ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed) => true,
+        Some(_) => false,
+        // Reading the body: the connection broke.
+        None => c.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::PermissionDenied && e.kind() != std::io::ErrorKind::StorageFull),
+    })
+}
+
+fn retry<T>(delays: &[u64], mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut delays = delays.iter();
+    loop {
+        match f() {
+            Err(e) if temporary(&e) => match delays.next() {
+                Some(s) => {
+                    eprintln!("warning: {e:#}; next attempt in {s} s");
+                    std::thread::sleep(std::time::Duration::from_secs(*s));
+                }
+                None => return Err(e),
+            },
+            r => return r,
+        }
+    }
+}
+
 /// Download `url` into memory (signatures, checksum files).
 pub fn download_bytes(url: &str) -> Result<Vec<u8>> {
+    retry(RETRY_DELAYS, || download_bytes_once(url))
+}
+
+fn download_bytes_once(url: &str) -> Result<Vec<u8>> {
     let mut resp = agent().get(url).call().with_context(|| format!("downloading {url}"))?;
     let mut out = Vec::new();
     resp.body_mut()
@@ -78,6 +115,10 @@ pub fn download_bytes(url: &str) -> Result<Vec<u8>> {
 /// Download `url` to `dest`, returning the sha256 of what was written.
 pub fn download_file(url: &str, dest: &Path, log: &mut dyn Write) -> Result<String> {
     writeln!(log, ":: downloading {url}")?;
+    retry(RETRY_DELAYS, || download_file_once(url, dest))
+}
+
+fn download_file_once(url: &str, dest: &Path) -> Result<String> {
     let mut resp = agent().get(url).call().with_context(|| format!("downloading {url}"))?;
     let tmp = tmp_sibling(dest, ".part");
     let mut out = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
@@ -151,14 +192,30 @@ fn fetch_one(src: &Source, ctx: &FetchContext<'_>, log: &mut dyn Write) -> Resul
         let dir = ctx.keys_dir.ok_or_else(|| fail!(Verify, "{filename}: no keys/pgp directory for this recipe"))?;
         pgp::load_certs(dir, &src.pgp_keys)
     };
+    let mut signer = None;
     if let Some(sig_url) = &src.signature {
-        let sig = download_bytes(&sub(ctx.vars, sig_url)?)?;
-        let signer = pgp::verify_detached(&cached, &sig, need_keys()?, src.allow_weak_signature)?;
-        writeln!(log, ":: {filename}: PGP signature ok ({signer})")?;
+        let url = sub(ctx.vars, sig_url)?;
+        let tar = tmp_sibling(&cached, ".tar");
+        let signed = if extract::signs_uncompressed(&url, &filename) {
+            extract::decompress_tar(&cached, &filename, &tar)?;
+            &tar
+        } else {
+            &cached
+        };
+        let by = with_proofs(&cached, download_bytes, |get| {
+            pgp::verify_detached(signed, &get(&url)?, need_keys()?, src.allow_weak_signature)
+        });
+        let _ = fs::remove_file(&tar);
+        let by = by?;
+        writeln!(log, ":: {filename}: PGP signature ok ({by})")?;
+        signer = Some(by.to_string());
     }
     if let Some(cs) = &src.checksums_signed {
-        verify_checksums_signed(cs, &cached, &filename, ctx.vars, need_keys()?, src.allow_weak_signature)?;
+        with_proofs(&cached, download_bytes, |get| {
+            verify_checksums_signed(cs, &cached, &filename, ctx.vars, need_keys()?, src.allow_weak_signature, get)
+        })?;
         writeln!(log, ":: {filename}: signed checksum ok")?;
+        signer.get_or_insert_with(|| format!("checksum file signed by one of {}", src.pgp_keys.join(", ")));
     }
 
     Ok(Fetched::File {
@@ -167,24 +224,51 @@ fn fetch_one(src: &Source, ctx: &FetchContext<'_>, log: &mut dyn Write) -> Resul
         sha256: want,
         extract: src.extract.unwrap_or(true),
         dest,
+        signer,
     })
 }
 
+type Getter<'a> = dyn FnMut(&str) -> Result<Vec<u8>> + 'a;
+
+/// Run `verify` with the signature files of an earlier successful run, kept
+/// next to the source, so that a cached source needs no network. They are
+/// verified like fresh ones; if that fails, they are downloaded again.
+fn with_proofs<T>(source: &Path, download: impl Fn(&str) -> Result<Vec<u8>>, mut verify: impl FnMut(&mut Getter<'_>) -> Result<T>) -> Result<T> {
+    let path = |url: &str| {
+        let id = hex::encode(Sha256::digest(url.as_bytes()));
+        source.with_file_name(format!("{}.proof-{}", source.file_name().unwrap_or_default().to_string_lossy(), &id[..16]))
+    };
+    if let Ok(v) = verify(&mut |url| Ok(fs::read(path(url))?)) {
+        return Ok(v);
+    }
+    let mut fresh = Vec::new();
+    let v = verify(&mut |url| {
+        let body = download(url)?;
+        fresh.push((path(url), body.clone()));
+        Ok(body)
+    })?;
+    for (p, body) in fresh {
+        crate::util::atomic_write(&p, &body)?;
+    }
+    Ok(v)
+}
+
 /// Download a signed checksum file and check `file` against its entry.
-pub fn verify_checksums_signed(
+fn verify_checksums_signed(
     cs: &ChecksumsSigned,
     file: &Path,
     filename: &str,
     vars: &Vars,
     certs: Vec<sequoia_openpgp::Cert>,
     allow_weak: bool,
+    get: &mut Getter<'_>,
 ) -> Result<()> {
-    let body = download_bytes(&sub(vars, &cs.url)?)?;
+    let body = get(&sub(vars, &cs.url)?)?;
     let content = if cs.clearsigned {
         pgp::verify_clearsigned(&body, certs, allow_weak)?
     } else {
         let sig_url = cs.signature.as_deref().context("checksums_signed without signature")?;
-        let sig = download_bytes(&sub(vars, sig_url)?)?;
+        let sig = get(&sub(vars, sig_url)?)?;
         let tmp = tmp_sibling(file, ".sums");
         fs::write(&tmp, &body)?;
         let r = pgp::verify_detached(&tmp, &sig, certs, allow_weak);
@@ -242,6 +326,7 @@ fn fetch_git(url: &str, commit: &str, sources: &Path, dest: String, log: &mut dy
     let has_commit = Command::new("git")
         .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
         .current_dir(&mirror)
+        .stderr(std::process::Stdio::null()) // "Not a valid object name" just means: fetch it
         .status()
         .is_ok_and(|s| s.success());
     if !has_commit {
@@ -250,4 +335,63 @@ fn fetch_git(url: &str, commit: &str, sources: &Path, dest: String, log: &mut dy
     }
     let name = default_filename(url).trim_end_matches(".git").to_owned();
     Ok(Fetched::Git { mirror, commit: commit.to_owned(), name, dest })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that answers `status` twice and then delivers; returns the
+    /// number of requests and whether the download succeeded.
+    fn attempts(status: &'static str) -> (u32, bool) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", l.local_addr().unwrap());
+        let t = std::thread::spawn(move || {
+            let mut n = 0;
+            loop {
+                n += 1;
+                let (mut c, _) = l.accept().unwrap();
+                let _ = c.read(&mut [0u8; 1024]);
+                let st = if n < 3 { status } else { "200 OK" };
+                let _ = c.write_all(format!("HTTP/1.1 {st}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").as_bytes());
+                if n == 3 || status.starts_with('4') {
+                    return n;
+                }
+            }
+        });
+        let r = retry(&[0, 0, 0], || download_bytes_once(&url));
+        (t.join().unwrap(), r.is_ok())
+    }
+
+    #[test]
+    fn only_temporary_errors_are_retried() {
+        assert_eq!(attempts("503 Unavailable"), (3, true));
+        assert_eq!(attempts("404 Not Found"), (1, false));
+    }
+
+    #[test]
+    fn proofs_are_reused_only_if_they_verify() {
+        let t = tempfile::tempdir().unwrap();
+        let source = t.path().join("abc");
+        let downloads = std::cell::Cell::new(0);
+        let run = |served: &'static str, accept: &'static str| {
+            with_proofs(
+                &source,
+                |_| {
+                    downloads.set(downloads.get() + 1);
+                    Ok(served.as_bytes().to_vec())
+                },
+                |get| if get("https://x/sig")? == accept.as_bytes() { Ok(()) } else { anyhow::bail!("bad signature") },
+            )
+            .is_ok()
+        };
+        assert!(!run("forged", "good"), "a bad signature fails");
+        assert!(run("good", "good"), "and was not kept");
+        assert_eq!(downloads.get(), 2);
+        assert!(run("unused", "good"), "no download");
+        assert_eq!(downloads.get(), 2);
+        assert!(run("newer", "newer"), "an outdated one is fetched again");
+        assert_eq!(downloads.get(), 3);
+        assert!(!run("newer", "good"));
+    }
 }

@@ -103,7 +103,7 @@ pub fn verify_detached(
     match strict {
         Ok(Some(signer)) => Ok(signer),
         Ok(None) => Err(fail!(Verify, "no signer")),
-        Err(e) => verify_detached_now(data_file, signature, &certs, &p)
+        Err(e) => verify_detached_now(data_file, signature, &certs, &p, allow_weak)
             .map_err(|_| fail!(Verify, "{}: {e:#}", data_file.display())),
     }
 }
@@ -113,13 +113,17 @@ pub fn verify_detached(
 /// the extension was signed later). Like GnuPG, accept a binary signature
 /// when the signing key is valid and signing-capable *now*, the signature
 /// itself is alive and passes the policy. Revoked keys still fail.
+/// With `allow_weak`, a primary key that states no usage at all (ddrescue:
+/// a key of 2003) may sign too.
 fn verify_detached_now(
     data_file: &Path,
     signature: &[u8],
     certs: &[Cert],
     p: &StandardPolicy<'static>,
+    allow_weak: bool,
 ) -> Result<Fingerprint> {
     use openpgp::Packet;
+    use openpgp::cert::amalgamation::key::PrimaryKey;
     use openpgp::types::SignatureType;
 
     let mut sigs = Vec::new();
@@ -141,7 +145,11 @@ fn verify_detached_now(
                 continue;
             }
             for issuer in sig.get_issuers() {
-                for ka in vc.keys().key_handle(issuer.clone()).for_signing().alive().revoked(false) {
+                for ka in vc.keys().key_handle(issuer.clone()).alive().revoked(false) {
+                    let no_usage = allow_weak && ka.primary() && ka.key_flags().is_none() && ka.key().pk_algo().for_signing();
+                    if !ka.for_signing() && !no_usage {
+                        continue;
+                    }
                     let mut ctx = sig.hash_algo().context()?.for_signature(sig.version());
                     let mut f = std::fs::File::open(data_file)?;
                     std::io::copy(&mut f, &mut ctx)?;
@@ -198,6 +206,29 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     const DAY: Duration = Duration::from_secs(86400);
+
+    /// A primary key without key flags signs only with `allow_weak`.
+    #[test]
+    fn key_without_usage_flags_needs_allow_weak() {
+        let (cert, _) = CertBuilder::new().add_userid("Old <old@example.org>").generate().unwrap();
+        let mut primary = cert.primary_key().key().clone().parts_into_secret().unwrap().into_keypair().unwrap();
+        // the same key, certified by a self-signature that states no usage
+        let user = openpgp::packet::UserID::from("Old <old@example.org>");
+        let binding = SignatureBuilder::new(SignatureType::PositiveCertification).sign_userid_binding(&mut primary, None, &user).unwrap();
+        let cert = Cert::from_packets(
+            vec![openpgp::Packet::from(cert.primary_key().key().clone().parts_into_public()), user.into(), binding.into()].into_iter(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data");
+        std::fs::write(&file, b"release").unwrap();
+        let sig = SignatureBuilder::new(SignatureType::Binary).sign_message(&mut primary, b"release").unwrap();
+        let sig = openpgp::Packet::from(sig).to_vec().unwrap();
+        assert!(verify_detached(&file, &sig, vec![cert.clone()], false).is_err());
+        assert_eq!(verify_detached(&file, &sig, vec![cert.clone()], true).unwrap(), cert.fingerprint());
+        std::fs::write(&file, b"changed").unwrap();
+        assert!(verify_detached(&file, &sig, vec![cert], true).is_err());
+    }
 
     /// The glibc 2.44 case: the signing subkey had expired when the release
     /// was signed; the owner extended it afterwards.

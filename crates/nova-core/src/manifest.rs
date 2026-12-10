@@ -83,6 +83,9 @@ pub struct ManifestBuild {
 pub struct Services {
     #[serde(default)]
     pub names: Vec<String>,
+    /// Suggested runlevel of each.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runlevels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

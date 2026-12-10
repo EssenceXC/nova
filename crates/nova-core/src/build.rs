@@ -104,7 +104,10 @@ pub fn plan_steps(p: &StepPlan<'_>) -> Result<Vec<Cmd>> {
     let mut std: BTreeMap<u8, Vec<Vec<String>>> = BTreeMap::new();
     let mut std_env = BTreeMap::new();
     let mut std_cwd = builddir.clone();
-    let mut fetch_cmd: Option<Vec<String>> = None;
+    let mut fetch_cmds: Vec<Vec<String>> = Vec::new();
+    for m in subs(&b.cargo_fetch)? {
+        fetch_cmds.push(s(&["cargo", "fetch", "--locked", "--manifest-path", &m]));
+    }
     let phase_idx = |ph: Phase| ph as u8;
     let mut put = |ph: Phase, argv: Vec<String>| std.entry(phase_idx(ph)).or_default().push(argv);
 
@@ -182,7 +185,7 @@ pub fn plan_steps(p: &StepPlan<'_>) -> Result<Vec<Cmd>> {
         }
         BuildSystem::Cargo => {
             if b.fetch_deps {
-                fetch_cmd = Some(s(&["cargo", "fetch", "--locked"]));
+                fetch_cmds.push(s(&["cargo", "fetch", "--locked"]));
             }
             let feats = opt_args(|o| &o.cargo_features);
             let mut bld = s(&["cargo", "build", "--release", "--frozen", "-j"]);
@@ -199,7 +202,7 @@ pub fn plan_steps(p: &StepPlan<'_>) -> Result<Vec<Cmd>> {
         }
         BuildSystem::Go => {
             if b.fetch_deps {
-                fetch_cmd = Some(s(&["go", "mod", "download"]));
+                fetch_cmds.push(s(&["go", "mod", "download"]));
             }
             let mut bld = s(&["go", "build", "-trimpath", "-mod=readonly", "-buildmode=pie", "-o", "build/"]);
             let pkgs = subs(&b.go_packages)?;
@@ -239,8 +242,10 @@ pub fn plan_steps(p: &StepPlan<'_>) -> Result<Vec<Cmd>> {
 
     let base_env = std_env;
     let mut out = Vec::new();
-    if let Some(argv) = fetch_cmd {
-        out.push(Cmd { phase: Phase::Prepare, argv, cwd: builddir.clone(), env: base_env.clone(), net: true });
+    for argv in fetch_cmds {
+        let mut env = base_env.clone();
+        env.insert("CARGO_NET_OFFLINE".into(), "false".into());
+        out.push(Cmd { phase: Phase::Prepare, argv, cwd: builddir.clone(), env, net: true });
     }
     for ph in [Phase::Prepare, Phase::Configure, Phase::Build, Phase::Check, Phase::Install, Phase::Post] {
         if ph == Phase::Check && !(p.run_checks && b.check) {
@@ -339,7 +344,7 @@ pub fn base_env(cfg: &Config, recipe: &Recipe, variant: Variant, jobs: u32, epoc
     set("NM", if b.lto && cc == "gcc" { "gcc-nm" } else { "nm" }.into());
     set("RANLIB", if b.lto && cc == "gcc" { "gcc-ranlib" } else { "ranlib" }.into());
     if variant == Variant::Multilib {
-        set("PKG_CONFIG_LIBDIR", "/usr/lib32/pkgconfig".into());
+        set("PKG_CONFIG_LIBDIR", "/usr/lib32/pkgconfig:/usr/share/pkgconfig".into());
     }
     set("SOURCE_DATE_EPOCH", epoch.to_string());
     set("TERM", "dumb".into());
@@ -347,6 +352,7 @@ pub fn base_env(cfg: &Config, recipe: &Recipe, variant: Variant, jobs: u32, epoc
     set("PATH", "/usr/bin".into());
     set("LC_ALL", "C.UTF-8".into());
     set("CARGO_HOME", format!("{SB_HOME}/cargo"));
+    set("CARGO_NET_OFFLINE", "true".into());
     set("GOPATH", format!("{SB_HOME}/go"));
     set("GOFLAGS", "-modcacherw".into());
     if let Some(p) = cfg.active_profile() {
@@ -712,6 +718,15 @@ mod tests {
         assert_eq!(cmds.len(), 3, "check is skipped without run_checks");
         assert_eq!(plan(&r, &opts, Variant::Native, true).len(), 4);
         assert!(cmds.iter().all(|c| c.cwd == "/build/src/foo-1.0" && !c.net));
+    }
+
+    #[test]
+    fn cargo_fetch_before_another_build_system() {
+        let r = recipe("cargo_fetch = [\"rust/Cargo.toml\"]\n", "cmake");
+        let cmds = plan(&r, &OptionSet::new(), Variant::Native, false);
+        assert_eq!(cmds[0].argv.join(" "), "cargo fetch --locked --manifest-path rust/Cargo.toml");
+        assert!(cmds[0].net && cmds[0].env["CARGO_NET_OFFLINE"] == "false");
+        assert!(cmds[1..].iter().all(|c| !c.net), "only the download has network access");
     }
 
     #[test]

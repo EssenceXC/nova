@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Edit {{ p.package }}{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/proposals/{{ p.id }}">{{ p.package }} {{ p.new_version }}</a></p>
+<h1>Edit the recipe</h1>
+{% if !p.reasons.is_empty() %}<div class="notice bad"><ul>{% for r in p.reasons %}<li>{{ r }}</li>{% endfor %}</ul></div>{% endif %}
+<p class="hint">Saving downloads, verifies{% if builds %} and builds{% endif %} everything again. Name and version must stay {{ p.package }} {{ p.new_version }}.</p>
+<form method="post" action="/proposals/{{ p.id }}/edit" class="stack wide">
+  <input type="hidden" name="csrf" value="{{ page.csrf }}">
+  <label>recipe.toml <textarea name="text" rows="40" spellcheck="false" wrap="off">{{ "\n" }}{{ text }}</textarea></label>
+  <div class="actions"><button class="primary">Save and verify</button> <a class="button" href="/proposals/{{ p.id }}">Cancel</a></div>
+</form>
+{% endblock %}

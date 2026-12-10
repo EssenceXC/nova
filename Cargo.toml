@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/nova-recipe", "crates/nova-core", "crates/nova"]
+exclude = ["updater"]   # the server has its own dependencies and lock file
 
 [workspace.package]
 version = "0.1.0"

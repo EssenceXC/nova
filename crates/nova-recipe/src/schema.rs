@@ -282,6 +282,10 @@ pub struct Build {
     pub strip: bool,
     #[serde(default)]
     pub fetch_deps: bool,
+    /// Manifests (`Cargo.toml`) of Rust code in a project with another build
+    /// system: their locked crates are downloaded before the build.
+    #[serde(default)]
+    pub cargo_fetch: Vec<String>,
     #[serde(default)]
     pub static_libs: bool,
     #[serde(default)]

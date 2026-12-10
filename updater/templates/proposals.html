@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Proposals{% endblock %}
+{% block content %}
+<h1>Proposals</h1>
+<nav class="tabs">{% for t in tabs %}<a href="/proposals?state={{ t.0 }}"{% if t.0 == state %} aria-current="page"{% endif %}>{{ t.1 }}{% if t.2 > 0 %} <span class="count">{{ t.2 }}</span>{% endif %}</a>{% endfor %}</nav>
+{% if rows.is_empty() %}<p class="empty">No proposals here.</p>{% else %}
+{% include "table.html" %}
+{% if bulk %}
+<form id="bulk" method="post" action="/proposals/bulk-approve" class="actions">
+  <input type="hidden" name="csrf" value="{{ page.csrf }}">
+  <button class="primary">Approve the selected ones</button>
+  <span class="hint">Only proposals with a valid signature, a passed test build and no warnings can be selected.</span>
+</form>
+{% endif %}{% endif %}
+{% endblock %}

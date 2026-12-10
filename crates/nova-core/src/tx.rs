@@ -14,9 +14,10 @@ use nova_recipe::schema::Hook;
 use serde::{Deserialize, Serialize};
 
 use crate::accounts;
+use crate::{bootstate, snapshot};
 use crate::archive::{self, PackageFile};
 use crate::config::Config;
-use crate::db::{Db, Installed, Reason, State, key_for};
+use crate::db::{Db, Installed, Reason, State, installonly_key, key_for};
 use crate::error::Failure;
 use crate::manifest::{FileEntry, FileType, package_file_name};
 use crate::util::{self, atomic_write, fsync_dir, join_under, sha256_file, tmp_sibling};
@@ -78,6 +79,9 @@ pub struct Action {
     pub from: Option<String>,
     pub to: Option<String>,
     pub reason: Option<Reason>,
+    /// Versions of this package are installed side by side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub installonly: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +154,11 @@ pub struct JournalRecord {
     pub action: Option<String>,
     /// Package file (install) or DB key (remove), on the first record of a package.
     pub file: Option<String>,
+    /// `planned` records only: how to apply the package.
+    pub reason: Option<Reason>,
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub nosave: bool,
 }
 
 impl JournalRecord {
@@ -164,6 +173,15 @@ impl JournalRecord {
         }
         if let Some(f) = &self.file {
             parts.push(format!("file = {}", q(f)));
+        }
+        if let Some(r) = &self.reason {
+            parts.push(format!("reason = {}", toml::Value::try_from(r).expect("a string")));
+        }
+        if let Some(r) = &self.repo {
+            parts.push(format!("repo = {}", q(r)));
+        }
+        if self.nosave {
+            parts.push("nosave = true".into());
         }
         parts.push(format!("step = {}", q(&self.step)));
         format!("{{ {} }}", parts.join(", "))
@@ -200,8 +218,14 @@ impl Journal {
             pkg: pkg.map(Into::into),
             action: action.map(Into::into),
             file: file.map(Into::into),
+            ..Default::default()
         };
-        writeln!(self.file, "{}", r.to_line())?;
+        self.append(&[r])
+    }
+
+    fn append(&mut self, records: &[JournalRecord]) -> Result<()> {
+        let text: String = records.iter().map(|r| r.to_line() + "\n").collect();
+        self.file.write_all(text.as_bytes())?;
         self.file.sync_all()?;
         Ok(())
     }
@@ -209,7 +233,11 @@ impl Journal {
 
 pub fn read_journal(cfg: &Config) -> Result<Option<Vec<JournalRecord>>> {
     match fs::read_to_string(&cfg.paths.journal) {
-        Ok(t) => Ok(Some(t.lines().filter(|l| !l.trim().is_empty()).map(JournalRecord::parse).collect::<Result<_>>()?)),
+        Ok(t) => {
+            // A power loss can leave half a record at the end: it never happened.
+            let complete = t.rfind('\n').map_or("", |n| &t[..n]);
+            Ok(Some(complete.lines().filter(|l| !l.trim().is_empty()).map(JournalRecord::parse).collect::<Result<_>>()?))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -238,6 +266,11 @@ pub struct Tx<'a> {
     touched: BTreeSet<String>,
     post_hooks: Vec<(String, Vec<Hook>)>,
     errors: Vec<String>,
+    /// DB keys of kernels this transaction installed.
+    new_kernels: BTreeSet<String>,
+    /// Remove superseded kernels in `finish` (not when rolling back).
+    prune_kernels: bool,
+    recovering: bool,
     _lock: Lock,
     out: &'a mut dyn Write,
 }
@@ -250,6 +283,9 @@ macro_rules! say {
 impl<'a> Tx<'a> {
     /// Take the lock, refuse if an interrupted transaction exists, allocate an id.
     pub fn begin(cfg: &'a Config, command: &str, out: &'a mut dyn Write) -> Result<Self> {
+        if let Some(s) = snapshot::booted_snapshot().filter(|_| cfg.paths.root == Path::new("/")) {
+            bail!("this is a boot of the snapshot {s}: changes would be lost. Make it permanent with `nova snapshot restore {s}` and reboot");
+        }
         let lock = Lock::acquire(cfg, true)?;
         if let Some(j) = read_journal(cfg)? {
             return Err(Failure::Interrupted(j.first().map_or(0, |r| r.tx)).into());
@@ -281,6 +317,9 @@ impl<'a> Tx<'a> {
             touched: BTreeSet::new(),
             post_hooks: vec![],
             errors: vec![],
+            new_kernels: BTreeSet::new(),
+            prune_kernels: true,
+            recovering: false,
             _lock: lock,
             out,
         })
@@ -358,7 +397,10 @@ impl<'a> Tx<'a> {
                         // links bootstrap/stage1.sh creates before `filesystem`).
                         let same_link = f.ty == FileType::Link
                             && fs::read_link(&disk).is_ok_and(|t| t.as_os_str() == f.data.as_str());
-                        if !same_link && fs::symlink_metadata(&disk).is_ok() && !self.overwrite.iter().any(|g| g.matches(&f.path)) {
+                        // /boot is not part of snapshots: a restored root does not
+                        // know kernels installed after it.
+                        let old_kernel = pf.manifest.package.installonly && f.path.starts_with("boot/");
+                        if !same_link && !old_kernel && fs::symlink_metadata(&disk).is_ok() && !self.overwrite.iter().any(|g| g.matches(&f.path)) {
                             problems.push(format!("/{}: exists on disk and is not owned by any package (use --overwrite)", f.path));
                         }
                     }
@@ -415,6 +457,35 @@ impl<'a> Tx<'a> {
             }
             return Err(e);
         }
+        if self.record.snapshot.is_none() && self.journal.is_none() {
+            self.record.snapshot = snapshot::create(self.cfg, self.record.id, &self.record.command, self.out)?;
+            save_record(self.cfg, &self.record)?;
+        }
+        // The whole batch first: recovery finishes it even if the power fails
+        // at the first package (a library and its rebuilt users belong together).
+        let tx = self.record.id;
+        let mut plan = Vec::new();
+        for (op, pf) in &loaded {
+            let base = JournalRecord { tx, step: "planned".into(), ..Default::default() };
+            plan.push(match op {
+                Op::Install { file, reason, repo } => JournalRecord {
+                    pkg: pf.as_ref().map(|p| p.manifest.package.name.clone()),
+                    action: Some("install".into()),
+                    file: Some(std::path::absolute(file)?.display().to_string()),
+                    reason: Some(*reason),
+                    repo: Some(repo.clone()),
+                    ..base
+                },
+                Op::Remove { key, nosave } => JournalRecord {
+                    pkg: self.db.load_key(key)?.map(|i| i.name().to_owned()),
+                    action: Some("remove".into()),
+                    file: Some(key.clone()),
+                    nosave: *nosave,
+                    ..base
+                },
+            });
+        }
+        self.journal()?.append(&plan)?;
         for (op, pf) in loaded {
             match op {
                 Op::Install { reason, repo, .. } => {
@@ -442,7 +513,8 @@ impl<'a> Tx<'a> {
             let st = c.status();
             if !st.as_ref().is_ok_and(|s| s.success()) {
                 let msg = format!("{pkg}: {ev} hook `{}` failed", h.run.join(" "));
-                if ev.starts_with("pre_") {
+                // Recovery must get to the end.
+                if ev.starts_with("pre_") && !self.recovering {
                     bail!(Failure::Hook(msg));
                 }
                 say!(self, "warning: {msg}");
@@ -499,11 +571,11 @@ impl<'a> Tx<'a> {
                     let _ = fs::remove_file(&tmp);
                     let mut out = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
                     io::copy(data, &mut out)?;
-                    out.sync_all()?;
-                    drop(out);
                     self.set_owner(&tmp, f)?;
                     // chown clears setuid bits, so set the mode afterwards.
                     fs::set_permissions(&tmp, fs::Permissions::from_mode(f.mode))?;
+                    // Content, owner and mode are on disk before the rename is.
+                    out.sync_all()?;
                 }
             }
             Ok(())
@@ -514,8 +586,13 @@ impl<'a> Tx<'a> {
     fn commit(&mut self, pf: &PackageFile, old: Option<&Installed>) -> Result<()> {
         let old_map = old.map(Installed::file_map).unwrap_or_default();
         let mut dirs = BTreeSet::new();
-        for f in pf.files.iter().filter(|f| f.ty != FileType::Dir) {
+        for f in &pf.files {
             let target = join_under(self.root(), &f.path)?;
+            if f.ty == FileType::Dir {
+                // Possibly created while staging.
+                dirs.extend(target.parent().map(Path::to_path_buf));
+                continue;
+            }
             let tmp = tmp_sibling(&target, ".nova-tmp");
             if fs::symlink_metadata(&tmp).is_err() {
                 // Already committed (recovery roll-forward).
@@ -523,6 +600,10 @@ impl<'a> Tx<'a> {
             }
             if let Some(p) = target.parent() {
                 dirs.insert(p.to_path_buf());
+            }
+            if crate::service::is_runlevel_link(f) && old_map.contains_key(f.path.as_str()) && fs::symlink_metadata(&target).is_err() {
+                fs::remove_file(&tmp)?; // the user disabled this service
+                continue;
             }
             if f.ty == FileType::Config && fs::symlink_metadata(&target).is_ok() {
                 let cur = sha256_file(&target).ok();
@@ -563,11 +644,13 @@ impl<'a> Tx<'a> {
             s
         };
         let mut dirs = Vec::new();
+        let mut changed = BTreeSet::new();
         for f in files {
             if keep.contains(f.path.as_str()) {
                 continue;
             }
             let p = join_under(self.root(), &f.path)?;
+            changed.extend(p.parent().map(Path::to_path_buf));
             match f.ty {
                 FileType::Dir => dirs.push((f.path.clone(), p)),
                 FileType::Config => {
@@ -599,7 +682,13 @@ impl<'a> Tx<'a> {
             if keep.contains(rel.as_str()) || all_dirs.contains(&rel) {
                 continue;
             }
-            let _ = fs::remove_dir(&p);
+            if fs::remove_dir(&p).is_ok() {
+                changed.extend(p.parent().map(Path::to_path_buf));
+            }
+        }
+        // On disk before the journal says so.
+        for d in changed.iter().filter(|d| d.is_dir()) {
+            fsync_dir(d)?;
         }
         Ok(())
     }
@@ -618,25 +707,30 @@ impl<'a> Tx<'a> {
             },
         };
         let kind_s = format!("{kind:?}").to_lowercase();
-        let (reason, pinned) = match &old {
+        // installonly packages have no upgrade events: a new release of an
+        // installed kernel needs its initramfs and test boot like a new one.
+        let upgrade = old.is_some() && !m.package.installonly;
+        // A further version of an installonly package inherits from the newest one.
+        let model = if old.is_none() && m.package.installonly { self.db.get(&name)? } else { old.clone() };
+        let (reason, pinned) = match &model {
             Some(o) if reason != Reason::Explicit => (o.state.reason, o.state.pinned),
             Some(o) => (Reason::Explicit, o.state.pinned),
             None => (reason, false),
         };
         // Record the action before touching the system, so that an interrupted
         // transaction can still be rolled back after recovery.
-        let action = Action { kind, name: name.clone(), from: old.as_ref().map(|o| o.manifest.full_version()), to: Some(m.full_version()), reason: Some(reason) };
+        let action = Action { kind, name: name.clone(), from: old.as_ref().map(|o| o.manifest.full_version()), to: Some(m.full_version()), reason: Some(reason), installonly: m.package.installonly };
         if !self.record.action.iter().any(|a| a.name == action.name && a.to == action.to) {
             self.record.action.push(action);
             save_record(self.cfg, &self.record)?;
         }
         if !recovering {
             say!(self, ":: {kind_s} {name} {}", m.full_version());
-            let file = pf.path.display().to_string();
+            let file = std::path::absolute(&pf.path)?.display().to_string();
             self.journal()?.log(Some(&name), Some(&kind_s), Some(&file), "begin_pkg")?;
             let hooks = pf.hooks.clone().unwrap_or_default();
-            let pre = if old.is_some() { &hooks.pre_upgrade } else { &hooks.pre_install };
-            self.run_hooks(&name, if old.is_some() { "pre_upgrade" } else { "pre_install" }, pre)?;
+            let (ev, pre) = if upgrade { ("pre_upgrade", &hooks.pre_upgrade) } else { ("pre_install", &hooks.pre_install) };
+            self.run_hooks(&name, ev, pre)?;
             if !m.groups.is_empty() || !m.users.is_empty() {
                 accounts::ensure(self.root(), &m.groups, &m.users)?;
             }
@@ -660,7 +754,7 @@ impl<'a> Tx<'a> {
                 cli_options: {
                     // Earlier choices, overridden by this transaction's, limited
                     // to options the new build still has.
-                    let mut c = old.as_ref().map(|o| o.state.cli_options.clone()).unwrap_or_default();
+                    let mut c = model.as_ref().map(|o| o.state.cli_options.clone()).unwrap_or_default();
                     if let Some(now) = self.cli_options.get(&name) {
                         c.extend(now.iter().map(|(k, v)| (k.clone(), *v)));
                     }
@@ -689,25 +783,38 @@ impl<'a> Tx<'a> {
         let _ = fs::remove_file(&prev);
         self.jlog(&name, "old_files_removed")?;
 
-        let hooks = pf.hooks.clone().unwrap_or_default();
-        let (ev, post) = if old.is_some() { ("post_upgrade", hooks.post_upgrade) } else { ("post_install", hooks.post_install) };
-        if !post.is_empty() {
-            self.post_hooks.push((format!("{name}:{ev}"), post));
-        }
+        self.installed_hooks(pf, upgrade);
         Ok(())
+    }
+
+    /// Queue what `finish` does for an installed package.
+    fn installed_hooks(&mut self, pf: &PackageFile, upgrade: bool) {
+        let m = &pf.manifest;
+        if m.package.installonly && bootstate::kver_of(&pf.files).is_some() {
+            self.new_kernels.insert(key_for(m));
+        }
+        let hooks = pf.hooks.clone().unwrap_or_default();
+        let (ev, post) = if upgrade { ("post_upgrade", hooks.post_upgrade) } else { ("post_install", hooks.post_install) };
+        if !post.is_empty() {
+            self.post_hooks.push((format!("{}:{ev}", m.package.name), post));
+        }
     }
 
     fn remove_one(&mut self, key: &str, nosave: bool) -> Result<()> {
         let Some(old) = self.db.load_key(key)? else { bail!("{key} is not installed") };
         let name = old.name().to_owned();
         say!(self, ":: remove {name} {}", old.manifest.full_version());
-        self.record.action.push(Action {
+        let action = Action {
             kind: ActionKind::Remove,
             name: name.clone(),
             from: Some(old.manifest.full_version()),
             to: None,
             reason: Some(old.state.reason),
-        });
+            installonly: old.manifest.package.installonly,
+        };
+        if !self.record.action.iter().any(|a| a.kind == ActionKind::Remove && a.name == action.name && a.from == action.from) {
+            self.record.action.push(action);
+        }
         save_record(self.cfg, &self.record)?;
         self.journal()?.log(Some(&name), Some("remove"), Some(key), "begin_pkg")?;
         let hooks = old.hooks.clone().unwrap_or_default();
@@ -731,8 +838,7 @@ impl<'a> Tx<'a> {
         }
         let live = self.root() == Path::new("/");
         for t in TRIGGERS {
-            let pats: Vec<glob::Pattern> = t.globs.iter().filter_map(|g| glob::Pattern::new(g).ok()).collect();
-            if !touched.iter().any(|p| pats.iter().any(|g| g.matches(p))) {
+            if !t.matches(touched.iter().map(String::as_str)) {
                 continue;
             }
             if t.live_only && !live {
@@ -791,8 +897,38 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
+    /// Remove the kernels that are no longer kept after this transaction
+    /// installed one (docs/kernel-and-boot.md §4.4).
+    fn remove_superseded_kernels(&mut self) -> Result<()> {
+        if !self.prune_kernels || self.new_kernels.is_empty() {
+            return Ok(());
+        }
+        let installed: Vec<bootstate::InstalledKernel> = self
+            .db
+            .load_all()?
+            .into_iter()
+            .filter(|i| i.manifest.package.installonly)
+            .filter_map(|i| {
+                let kver = bootstate::kver_of(&i.files)?;
+                Some(bootstate::InstalledKernel { package: i.name().to_owned(), new: self.new_kernels.contains(&i.key), kver, key: i.key })
+            })
+            .collect();
+        let state = bootstate::State::load(self.root())?;
+        let keep = self.cfg.nova.kernel.as_ref().map_or(3, |k| k.keep) as usize;
+        let in_snapshots: HashSet<String> = snapshot::load(self.root())?.into_iter().filter_map(|s| s.kernel).collect();
+        let kver = |key: &String| installed.iter().find(|i| &i.key == key).map(|i| i.kver.clone()).unwrap_or_default();
+        for key in bootstate::superseded(&state, &installed, running_kernel(self.cfg).as_deref(), keep) {
+            if in_snapshots.contains(&kver(&key)) {
+                continue; // the snapshot could not boot without it
+            }
+            self.remove_one(&key, false)?;
+        }
+        self.run_triggers()
+    }
+
     /// Finish: post hooks, journal removal, final state, cache pruning.
     pub fn finish(mut self) -> Result<TxState> {
+        self.remove_superseded_kernels()?;
         let hooks = std::mem::take(&mut self.post_hooks);
         for (label, list) in hooks {
             let (pkg, ev) = label.split_once(':').unwrap_or((&label, "post"));
@@ -807,12 +943,32 @@ impl<'a> Tx<'a> {
         let state = if self.errors.is_empty() { TxState::Done } else { TxState::DoneWithErrors };
         self.record.finished = Some(util::toml_datetime_now());
         self.set_state(state)?;
+        let root = self.root().to_path_buf();
+        refresh_init(&root, self.out);
         prune_cache(self.cfg)?;
         if state == TxState::DoneWithErrors {
             return Err(Failure::Hook(format!("transaction {} done with errors: {}", self.record.id, self.errors.join("; "))).into());
         }
         Ok(state)
     }
+}
+
+/// `uname -r`, if the target root is the running system.
+fn running_kernel(cfg: &Config) -> Option<String> {
+    let live = cfg.paths.root == Path::new("/");
+    live.then(|| fs::read_to_string("/proc/sys/kernel/osrelease").ok()).flatten().map(|s| s.trim().to_owned())
+}
+
+/// Refuse to remove the running kernel before anything is changed.
+pub fn check_kernel_removal<'k>(cfg: &Config, keys: impl Iterator<Item = &'k str>) -> Result<()> {
+    let Some(running) = running_kernel(cfg) else { return Ok(()) };
+    let db = Db::new(&cfg.paths.db);
+    for key in keys {
+        if db.load_key(key)?.is_some_and(|i| i.manifest.package.installonly && bootstate::kver_of(&i.files).as_ref() == Some(&running)) {
+            bail!("{key} is the running kernel; boot another one first (GRUB: Advanced options)");
+        }
+    }
+    Ok(())
 }
 
 /// Runtime directories no package may contain (package-format.md §2.4):
@@ -852,16 +1008,42 @@ struct Trigger {
     per_kernel: bool,
 }
 
+impl Trigger {
+    /// `*` stays within one directory (kernel packages have
+    /// `usr/lib/modules/<kver>/vdso/*.so`, which is nothing for ldconfig).
+    fn matches<'p>(&self, mut touched: impl Iterator<Item = &'p str>) -> bool {
+        let pats: Vec<glob::Pattern> = self.globs.iter().map(|g| glob::Pattern::new(g).expect("valid pattern")).collect();
+        let opts = glob::MatchOptions { require_literal_separator: true, ..Default::default() };
+        touched.any(|p| pats.iter().any(|g| g.matches_with(p, opts)))
+    }
+}
+
+/// OpenRC's init keeps the files it has mapped (libc, ld.so.cache) open after
+/// an upgrade deleted them; `/` could then not be remounted read-only at
+/// shutdown. Let it execute itself again, which keeps the running services.
+fn refresh_init(root: &Path, out: &mut dyn Write) {
+    let shutdown = Path::new("/usr/bin/openrc-shutdown");
+    let init = fs::read_link("/proc/1/exe").unwrap_or_default();
+    let is_openrc = init.to_string_lossy().trim_end_matches(" (deleted)").ends_with("/openrc-init");
+    if root != Path::new("/") || !is_openrc || !shutdown.is_file() {
+        return;
+    }
+    if fs::read_to_string("/proc/1/maps").is_ok_and(|m| m.lines().any(|l| l.ends_with(" (deleted)"))) {
+        let ok = Command::new(shutdown).arg("--reexec").status().is_ok_and(|s| s.success());
+        let _ = if ok { writeln!(out, ":: restarted init (it used replaced files)") } else { writeln!(out, "warning: `openrc-shutdown --reexec` failed") };
+    }
+}
+
 /// Global triggers (docs/recipe-format.md §14).
 const TRIGGERS: &[Trigger] = &[
     Trigger { globs: &["usr/lib/*.so*", "usr/lib32/*.so*"], argv: &["/usr/bin/ldconfig"], live_only: false, needs: None, per_kernel: false },
     Trigger { globs: &["usr/share/glib-2.0/schemas/*"], argv: &["/usr/bin/glib-compile-schemas", "/usr/share/glib-2.0/schemas"], live_only: false, needs: None, per_kernel: false },
-    Trigger { globs: &["usr/share/icons/*/*"], argv: &["/usr/bin/gtk-update-icon-cache", "-q", "-t", "-f", "/usr/share/icons/hicolor"], live_only: false, needs: None, per_kernel: false },
+    Trigger { globs: &["usr/share/icons/*/**"], argv: &["/usr/bin/gtk-update-icon-cache", "-q", "-t", "-f", "/usr/share/icons/hicolor"], live_only: false, needs: None, per_kernel: false },
     Trigger { globs: &["usr/share/applications/*.desktop"], argv: &["/usr/bin/update-desktop-database", "-q"], live_only: false, needs: None, per_kernel: false },
     Trigger { globs: &["usr/share/mime/packages/*"], argv: &["/usr/bin/update-mime-database", "/usr/share/mime"], live_only: false, needs: None, per_kernel: false },
     Trigger { globs: &["usr/share/fonts/**"], argv: &["/usr/bin/fc-cache", "-s"], live_only: false, needs: None, per_kernel: false },
     Trigger { globs: &["usr/lib/udev/rules.d/*"], argv: &["/usr/bin/udevadm", "control", "--reload"], live_only: true, needs: Some("/run/udev/control"), per_kernel: false },
-    Trigger { globs: &["usr/lib/modules/*/*"], argv: &["/usr/bin/depmod", "-a"], live_only: false, needs: None, per_kernel: true },
+    Trigger { globs: &["usr/lib/modules/*/**"], argv: &["/usr/bin/depmod", "-a"], live_only: false, needs: None, per_kernel: true },
 ];
 
 // ------------------------------------------------------------------ cache
@@ -959,104 +1141,130 @@ pub fn recover(cfg: &Config, rollback_after: bool, out: &mut dyn Write) -> Resul
     record.state = TxState::Interrupted;
     save_record(cfg, &record)?;
 
-    // Last step per package, in journal order.
-    let mut order: Vec<(String, String, String, String)> = Vec::new(); // pkg, action, file, last step
-    for r in &records {
-        let Some(pkg) = &r.pkg else { continue };
-        if r.step == "begin_pkg" {
-            order.push((pkg.clone(), r.action.clone().unwrap_or_default(), r.file.clone().unwrap_or_default(), r.step.clone()));
-        } else if let Some(e) = order.iter_mut().rev().find(|e| &e.0 == pkg) {
-            e.3 = r.step.clone();
+    // Every package of the transaction with its last step, in order.
+    struct Item {
+        pkg: String,
+        action: String,
+        file: String,
+        last: String,
+        reason: Option<Reason>,
+        repo: Option<String>,
+        nosave: bool,
+    }
+    let mut items: Vec<Item> = Vec::new();
+    for r in records {
+        let Some(pkg) = r.pkg else { continue };
+        let (action, file) = (r.action.unwrap_or_default(), r.file.unwrap_or_default());
+        match r.step.as_str() {
+            "begin_pkg" => match items.iter_mut().find(|e| e.last == "planned" && e.pkg == pkg && e.file == file) {
+                Some(e) => (e.last, e.action) = (r.step, action),
+                None => items.push(Item { pkg, action, file, last: r.step, reason: None, repo: None, nosave: false }),
+            },
+            "planned" => items.push(Item { pkg, action, file, last: r.step, reason: r.reason, repo: r.repo, nosave: r.nosave }),
+            _ => {
+                if let Some(e) = items.iter_mut().rev().find(|e| e.pkg == pkg && e.last != "planned") {
+                    e.last = r.step;
+                }
+            }
         }
     }
 
-    {
-        let mut sink = Vec::<u8>::new();
-        let mut tx = Tx {
-            cfg,
-            record,
-            db: Db::new(&cfg.paths.db),
-            journal: Some(Journal::create(&cfg.paths.journal, txid)?),
-            overwrite: vec![],
-            cli_options: BTreeMap::new(),
-            touched: BTreeSet::new(),
-            post_hooks: vec![],
-            errors: vec![],
-            _lock: lock,
-            out: &mut sink,
-        };
-        for (pkg, action, file, last) in order {
-            writeln!(out, "  {pkg} ({action}): last step `{last}`")?;
-            if action == "remove" {
-                if last != "db_removed" {
-                    if let Some(old) = tx.db.load_key(&file)? {
-                        let files = old.files.clone();
-                        tx.remove_files(&files, &HashSet::new(), false, Some(&file))?;
-                        tx.db.remove(&file)?;
-                    }
-                }
+    let mut tx = Tx {
+        cfg,
+        record,
+        db: Db::new(&cfg.paths.db),
+        journal: Some(Journal::create(&cfg.paths.journal, txid)?),
+        overwrite: vec![],
+        cli_options: BTreeMap::new(),
+        touched: BTreeSet::new(),
+        post_hooks: vec![],
+        errors: vec![],
+        new_kernels: BTreeSet::new(),
+        prune_kernels: true,
+        recovering: true,
+        _lock: lock,
+        out: &mut *out,
+    };
+    for it in items {
+        say!(tx, "  {} ({}): last step `{}`", it.pkg, it.action, it.last);
+        if it.action == "remove" {
+            if it.last != "db_removed" && tx.db.load_key(&it.file)?.is_some() {
+                tx.remove_one(&it.file, it.nosave)?;
+            }
+            continue;
+        }
+        let pf = match archive::read_meta(Path::new(&it.file)) {
+            Ok(pf) => pf,
+            // Not started: the package stays at its old version.
+            Err(e) if it.last == "planned" => {
+                let msg = format!("{}: not installed, {} is missing ({e:#})", it.pkg, it.file);
+                say!(tx, "warning: {msg}");
+                tx.errors.push(msg);
                 continue;
             }
-            let pf = archive::read_meta(Path::new(&file))
-                .with_context(|| format!("package {file} needed for recovery is missing"))?;
-            match last.as_str() {
-                "begin_pkg" => {
-                    // Nothing was staged yet (hooks/users only): clean up stray temp files.
-                    for f in &pf.files {
-                        let _ = fs::remove_file(tmp_sibling(&join_under(&cfg.paths.root, &f.path)?, ".nova-tmp"));
-                    }
+            Err(e) => return Err(e.context(format!("package {} needed for recovery is missing", it.file))),
+        };
+        let installed = tx.db.load_key(&key_for(&pf.manifest))?;
+        let repo = it.repo.or_else(|| installed.as_ref().map(|i| i.state.repo.clone())).unwrap_or_else(|| "local".into());
+        let reason = it.reason.or_else(|| installed.as_ref().map(|i| i.state.reason)).unwrap_or(Reason::Explicit);
+        match it.last.as_str() {
+            "planned" | "begin_pkg" => tx.install_one(&pf, reason, &repo, false)?,
+            "db_updated" | "old_files_removed" => {
+                // New files and DB entry are in place; remove what is left of the old version.
+                let key = key_for(&pf.manifest);
+                let prev = tx.db.dir.join(&key).join("files.prev");
+                if let Ok(text) = fs::read_to_string(&prev) {
+                    let old = crate::manifest::parse_files(&text)?;
+                    let keep: HashSet<&str> = pf.files.iter().map(|f| f.path.as_str()).collect();
+                    tx.remove_files(&old, &keep, false, None)?;
+                    let _ = fs::remove_file(&prev);
                 }
-                "old_files_removed" => {}
-                _ => {
-                    // users_created / files_staged / files_committed / db_updated:
-                    // roll forward. Already-committed files are skipped.
-                    let repo = tx.db.load_key(&key_for(&pf.manifest))?.map(|i| i.state.repo).unwrap_or_else(|| "local".into());
-                    let reason = tx.db.load_key(&key_for(&pf.manifest))?.map_or(Reason::Explicit, |i| i.state.reason);
-                    if last == "db_updated" {
-                        // New files and DB entry are in place; remove what is left of the old version.
-                        let key = key_for(&pf.manifest);
-                        let prev = tx.db.dir.join(&key).join("files.prev");
-                        if let Ok(text) = fs::read_to_string(&prev) {
-                            let old = crate::manifest::parse_files(&text)?;
-                            let keep: HashSet<&str> = pf.files.iter().map(|f| f.path.as_str()).collect();
-                            tx.remove_files(&old, &keep, false, None)?;
-                            let _ = fs::remove_file(&prev);
-                        }
-                    } else {
-                        tx.install_one(&pf, reason, &repo, true)?;
-                    }
-                }
+                // Triggers and post hooks run at the end of a transaction,
+                // so they have not run yet.
+                tx.touched.extend(pf.files.iter().filter(|f| f.ty != FileType::Dir).map(|f| f.path.clone()));
+                tx.installed_hooks(&pf, it.action != "install" && !pf.manifest.package.installonly);
             }
+            // users_created / files_staged / files_committed: roll forward.
+            // Already-committed files are skipped.
+            _ => tx.install_one(&pf, reason, &repo, true)?,
         }
-        tx.run_triggers()?;
-        if let Some(mut j) = tx.journal.take() {
-            j.log(None, None, None, "end")?;
-        }
-        fs::remove_file(&cfg.paths.journal)?;
-        tx.record.finished = Some(util::toml_datetime_now());
-        tx.record.state = TxState::Done;
-        save_record(cfg, &tx.record)?;
     }
+    tx.run_triggers()?;
+    let finished = tx.finish();
     writeln!(out, ":: transaction {txid} completed (rolled forward)")?;
     if rollback_after {
         rollback(cfg, txid, out)?;
+    } else {
+        finished?;
     }
     Ok(Some(txid))
 }
 
 // ------------------------------------------------------------------ rollback
 
+/// `version` of `[epoch:]version-release`.
+fn upstream_version(full: &str) -> &str {
+    let v = full.split_once(':').map_or(full, |(_, v)| v);
+    v.rsplit_once('-').map_or(v, |(v, _)| v)
+}
+
 /// Operations that restore every package touched by `actions` (in
 /// transaction order) to its state before the first of them.
 fn restore_ops(cfg: &Config, actions: &[(u64, Action)]) -> Result<Vec<Op>> {
     let db = Db::new(&cfg.paths.db);
-    let mut first: BTreeMap<&str, &(u64, Action)> = BTreeMap::new();
+    // DB key: every version of an installonly package is restored by itself.
+    let key_of = |a: &Action| {
+        let full = a.to.as_ref().or(a.from.as_ref()).filter(|_| a.installonly);
+        full.map_or_else(|| a.name.clone(), |v| installonly_key(&a.name, upstream_version(v)))
+    };
+    let mut first: BTreeMap<String, &(u64, Action)> = BTreeMap::new();
     for ta in actions {
-        first.entry(ta.1.name.as_str()).or_insert(ta);
+        first.entry(key_of(&ta.1)).or_insert(ta);
     }
     let (mut installs, mut removes, mut missing) = (Vec::new(), Vec::new(), Vec::new());
-    for (name, (txid, a)) in first {
-        let current = db.get(name)?;
+    for (key, (txid, a)) in &first {
+        let name = a.name.as_str();
+        let current = if a.installonly { db.load_key(key)? } else { db.get(name)? };
         match &a.from {
             None => {
                 if let Some(i) = current {
@@ -1066,7 +1274,7 @@ fn restore_ops(cfg: &Config, actions: &[(u64, Action)]) -> Result<Vec<Op>> {
             Some(from) => {
                 let old_build = superseded_package(cfg, &txid.to_string(), name, from);
                 let rebuilt = a.kind == ActionKind::Reinstall && old_build.is_file();
-                if !rebuilt && current.as_ref().is_some_and(|i| &i.manifest.full_version() == from) && actions.iter().all(|(_, b)| b.name != name || b.kind != ActionKind::Reinstall) {
+                if !rebuilt && current.as_ref().is_some_and(|i| &i.manifest.full_version() == from) && actions.iter().all(|(_, b)| key_of(b) != *key || b.kind != ActionKind::Reinstall) {
                     continue; // already there (and never rebuilt in between)
                 }
                 let file = if rebuilt { old_build } else { cached_package(cfg, name, from) };
@@ -1085,6 +1293,7 @@ fn restore_ops(cfg: &Config, actions: &[(u64, Action)]) -> Result<Vec<Op>> {
             missing.join(", ")
         );
     }
+    check_kernel_removal(cfg, removes.iter().filter_map(|o| if let Op::Remove { key, .. } = o { Some(key.as_str()) } else { None }))?;
     installs.extend(removes);
     Ok(installs)
 }
@@ -1102,6 +1311,7 @@ pub fn rollback(cfg: &Config, txid: u64, out: &mut dyn Write) -> Result<u64> {
     }
     let ops = restore_ops(cfg, &rec.action.iter().map(|a| (txid, a.clone())).collect::<Vec<_>>())?;
     let mut tx = Tx::begin(cfg, &format!("nova rollback {txid}"), out)?;
+    tx.prune_kernels = false;
     let id = tx.id();
     tx.apply(ops)?;
     tx.finish()?;
@@ -1124,6 +1334,7 @@ pub fn rollback_to(cfg: &Config, txid: u64, out: &mut dyn Write) -> Result<u64> 
     let actions: Vec<(u64, Action)> = later.iter().flat_map(|r| r.action.iter().map(move |a| (r.id, a.clone()))).collect();
     let ops = restore_ops(cfg, &actions)?;
     let mut tx = Tx::begin(cfg, &format!("nova rollback --to {txid}"), out)?;
+    tx.prune_kernels = false;
     let id = tx.id();
     tx.apply(ops)?;
     tx.finish()?;
@@ -1136,7 +1347,7 @@ mod tests {
 
     #[test]
     fn journal_lines() {
-        let r = JournalRecord { tx: 42, step: "files_staged".into(), pkg: Some("openssl".into()), action: Some("upgrade".into()), file: Some("/var/cache/nova/pkgs/a \"b\".nova".into()) };
+        let r = JournalRecord { tx: 42, step: "files_staged".into(), pkg: Some("openssl".into()), action: Some("upgrade".into()), file: Some("/var/cache/nova/pkgs/a \"b\".nova".into()), reason: Some(Reason::Build), repo: Some("favor".into()), nosave: true };
         let l = r.to_line();
         assert!(l.starts_with("{ tx = 42, pkg = \"openssl\""), "{l}");
         assert_eq!(JournalRecord::parse(&l).unwrap(), r);
@@ -1216,5 +1427,26 @@ mod skeleton_tests {
         assert_eq!(mode("home"), 0o700, "existing directory untouched");
         assert_eq!(fs::read_link(r.join("var/run")).unwrap(), Path::new("../run"));
         ensure_skeleton(r).unwrap(); // idempotent
+    }
+}
+
+#[cfg(test)]
+mod trigger_tests {
+    use super::*;
+
+    fn fired(path: &str) -> Vec<&'static str> {
+        TRIGGERS.iter().filter(|t| t.matches([path].into_iter())).map(|t| t.argv[0]).collect()
+    }
+
+    #[test]
+    fn triggers_match_their_paths() {
+        assert_eq!(fired("usr/lib/libz.so.1.3"), ["/usr/bin/ldconfig"]);
+        assert_eq!(fired("usr/lib32/libz.so"), ["/usr/bin/ldconfig"]);
+        assert_eq!(fired("usr/lib/modules/7.3.8-favor/vdso/vdso64.so"), ["/usr/bin/depmod"]);
+        assert_eq!(fired("usr/lib/modules/7.3.8-favor/kernel/fs/xfs/xfs.ko.zst"), ["/usr/bin/depmod"]);
+        assert_eq!(fired("usr/lib/modules/7.3.8-favor/modules.order"), ["/usr/bin/depmod"]);
+        assert_eq!(fired("usr/share/icons/hicolor/48x48/apps/x.png"), ["/usr/bin/gtk-update-icon-cache"]);
+        assert_eq!(fired("usr/share/fonts/TTF/a/x.ttf"), ["/usr/bin/fc-cache"]);
+        assert!(fired("usr/bin/ls").is_empty());
     }
 }

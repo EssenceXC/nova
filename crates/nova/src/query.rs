@@ -225,7 +225,7 @@ fn dependency_order(recipes: &Recipes, names: &[String]) -> Vec<String> {
     out
 }
 
-pub(crate) fn cmd_rebuild(ctx: &Ctx, packages: Vec<String>, all: bool, flags: BuildFlags) -> Result<()> {
+pub(crate) fn cmd_rebuild(ctx: &Ctx, packages: Vec<String>, all: bool, exclude: &[String], flags: BuildFlags) -> Result<()> {
     let cfg = &ctx.cfg;
     let inst = installed(cfg)?;
     let packages = if all {
@@ -234,6 +234,9 @@ pub(crate) fn cmd_rebuild(ctx: &Ctx, packages: Vec<String>, all: bool, flags: Bu
             .iter()
             .filter(|i| i.state.origin == nova_core::manifest::Origin::Source && recipes.lookup(i.name()).is_some())
             .map(|i| i.name().to_owned())
+            .filter(|n| !exclude.contains(n))
+            .collect::<std::collections::BTreeSet<_>>() // a kernel counts once
+            .into_iter()
             .collect();
         for i in inst.iter().filter(|i| recipes.lookup(i.name()).is_none()) {
             println!("note: {} has no recipe, not rebuilt", i.name());

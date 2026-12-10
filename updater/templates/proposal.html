@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}{{ p.package }} {{ p.new_version }}{% endblock %}
+{% block refresh %}{% if running %}<meta http-equiv="refresh" content="5">{% endif %}{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/packages/{{ p.package }}">{{ p.package }}</a></p>
+<h1>{{ p.package }} <span class="ver">{{ p.old_version }} → {{ p.new_version }}</span></h1>
+<p><span class="state {{ row.state_class }}">{{ row.state }}</span> {% for b in row.badges %}<span class="badge {{ b.class }}">{{ b.text }}</span> {% endfor %}</p>
+{% if running %}<p class="hint">This page reloads until the work is done.</p>{% endif %}
+{% if !p.reasons.is_empty() %}<div class="notice bad"><strong>{% if p.state == "failed" %}The last attempt failed. It is tried again at the next check.{% else %}This needs your hand:{% endif %}</strong><ul>{% for r in p.reasons %}<li>{{ r }}</li>{% endfor %}</ul></div>{% endif %}
+{% if let Some(r) = p.decision_reason %}<p>Reason: {{ r }}</p>{% endif %}
+{% if let Some(n) = p.superseded_by %}<p>Replaced by <a href="/proposals/{{ n }}">a newer proposal</a>.</p>{% endif %}
+{% if let Some(c) = p.commit_id %}<p>Commit <code>{{ c }}</code>, {{ decided }}</p>{% endif %}
+{% if let Some(u) = snoozed %}<p>Snoozed until {{ u }}.</p>{% endif %}
+
+<h2>Where it comes from</h2>
+<dl class="facts">
+  <dt>Found by</dt><dd>{{ provider }}, {{ created }}</dd>
+  {% if let Some(u) = changelog %}<dt>Changelog</dt><dd><a href="{{ u }}" rel="noreferrer noopener">{{ u }}</a></dd>{% endif %}
+  {% if let Some(u) = homepage %}<dt>Homepage</dt><dd><a href="{{ u }}" rel="noreferrer noopener">{{ u }}</a></dd>{% endif %}
+</dl>
+{% if !p.sources.is_empty() %}
+<ul class="sources">{% for s in p.sources %}<li>
+  <div class="url">{{ s.url }}</div>
+  <div><code>{{ s.sha256 }}</code></div>
+  {% if let Some(k) = s.signer %}<div class="ok">Signature valid: {{ k }}</div>
+  {% else if s.signed %}<div class="err">Signature not valid</div>
+  {% else %}<div class="warn">Upstream does not sign this file. The checksum only says that everyone gets the same file.</div>{% endif %}
+  {% if s.unchanged %}<div class="hint">Same file as before</div>{% endif %}
+</li>{% endfor %}</ul>{% endif %}
+{% if has_log %}<p><a href="/proposals/{{ p.id }}/log/verify">Download and signature log</a></p>{% endif %}
+
+<h2>Recipe</h2>
+{% if !p.lint.is_empty() %}<div class="notice"><strong>New messages from nova lint</strong><ul>{% for l in p.lint %}<li>{{ l }}</li>{% endfor %}</ul></div>{% endif %}
+{% if diff.is_empty() %}<p class="empty">No change yet.</p>{% else %}
+<pre class="diff">{% for l in diff %}<span class="{{ l.0 }}">{{ l.1 }}</span>{% endfor %}</pre>{% endif %}
+
+<h2>Test build</h2>
+{% if let Some(b) = p.build %}
+<p><span class="state {% if b.status == "passed" %}good{% else if b.status == "failed" %}bad{% endif %}">{{ b.status }}</span>{% if b.seconds > 0 %} in {{ b.seconds }} s{% endif %}{% if !b.note.is_empty() %} — {{ b.note }}{% endif %}{% if b.log.is_some() %} · <a href="/proposals/{{ p.id }}/log/build">log</a>{% endif %}</p>
+{% if b.status == "passed" %}
+<dl class="facts">
+  <dt>Compared with</dt><dd>{% if let Some(v) = b.compared_with %}{{ p.package }} {{ v }} in the build image{% else %}nothing, the build image has no {{ p.package }}{% endif %}</dd>
+  <dt>Installed size</dt><dd>{% if let Some(s) = size_old %}{{ s }} → {% endif %}{{ size_new }}</dd>
+</dl>
+{% for l in lists %}{% if !l.1.is_empty() %}<details{% if l.2 %} open{% endif %}><summary{% if l.2 %} class="err"{% endif %}>{{ l.0 }} ({{ l.1.len() }})</summary><pre>{% for f in l.1 %}{{ f }}
+{% endfor %}</pre></details>{% endif %}{% endfor %}
+{% endif %}
+{% else if p.state == "building" %}<p>Waiting or running.{% if has_build_log %} <a href="/proposals/{{ p.id }}/log/build">log</a>{% endif %}</p>
+{% else %}<p class="empty">{% if builds %}Not built yet.{% else %}Test builds are turned off.{% endif %}</p>{% endif %}
+
+<h2>Vulnerabilities</h2>
+{% if !cves_known %}<p class="empty">Not known{% if no_cpe %}: the recipe has no CPE name or OSV package{% endif %}.</p>
+{% else %}
+<h3>Fixed by this update</h3>
+{% if fixed.is_empty() %}<p class="empty">None known.</p>{% else %}<ul class="cves">{% for c in fixed %}<li><strong>{{ c.id }}</strong> <span class="badge {{ c.severity }}">{{ c.severity }}{% if let Some(s) = c.cvss %} {{ s }}{% endif %}</span> {{ c.summary }}</li>{% endfor %}</ul>{% endif %}
+{% if !remaining.is_empty() %}<h3>Still open with {{ p.new_version }}</h3><ul class="cves">{% for c in remaining %}<li><strong>{{ c.id }}</strong> <span class="badge {{ c.severity }}">{{ c.severity }}{% if let Some(s) = c.cvss %} {{ s }}{% endif %}</span> {{ c.summary }}</li>{% endfor %}</ul>{% endif %}
+{% endif %}
+
+{% if open || p.state == "failed" %}
+<h2>Decision</h2>
+<div class="decide">
+{% if p.state == "pending" %}
+<form method="post" action="/proposals/{{ p.id }}/approve" class="stack">
+  <input type="hidden" name="csrf" value="{{ page.csrf }}">
+  {% if !warnings.is_empty() %}<p class="hint">Needs a fresh code because of: {{ warnings }}.</p><label>Code from the authenticator app <input name="code" autocomplete="one-time-code" inputmode="numeric" required></label>{% endif %}
+  <button class="primary">Approve and commit to main</button>
+</form>
+{% endif %}
+<form method="post" action="/proposals/{{ p.id }}/reject" class="stack">
+  <input type="hidden" name="csrf" value="{{ page.csrf }}">
+  <label>Reason <input name="reason" required maxlength="500"></label>
+  <button class="danger">Reject {{ p.new_version }} for good</button>
+</form>
+{% if p.state == "pending" || p.state == "needs_manual" %}
+<form method="post" action="/proposals/{{ p.id }}/snooze" class="stack">
+  <input type="hidden" name="csrf" value="{{ page.csrf }}">
+  <label>Hide until <input type="date" name="until" value="{{ next_week }}" required></label>
+  <button>Snooze</button>
+</form>
+{% endif %}
+</div>
+<p class="actions">
+{% if p.state == "pending" || p.state == "needs_manual" || p.state == "snoozed" %}<a class="button" href="/proposals/{{ p.id }}/edit">Edit the recipe</a>{% endif %}
+</p>
+{% if p.state != "building" && p.state != "verifying" && p.state != "detected" %}
+<form method="post" action="/proposals/{{ p.id }}/again" class="actions">
+  <input type="hidden" name="csrf" value="{{ page.csrf }}"><button>Verify{% if builds %} and build{% endif %} again</button>
+</form>{% endif %}
+{% endif %}
+{% endblock %}

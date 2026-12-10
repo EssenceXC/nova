@@ -7,7 +7,6 @@ prefixes = [
   "cdn.kernel.org/",
   "cdn.openbsd.org/",
   "curl.se/download/",
-  "download.gnome.org/",
   "download.kde.org/",
   "ftp.gnu.org/",
   "ftpmirror.gnu.org/",

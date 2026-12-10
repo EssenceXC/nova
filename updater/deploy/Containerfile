@@ -1,0 +1,19 @@
+# nova-updater. Build from the root of the nova repository:
+#   podman build -f updater/deploy/Containerfile -t nova-updater .
+FROM docker.io/library/rust:1-slim-trixie AS build
+RUN apt-get update && apt-get install -y --no-install-recommends clang cmake make pkg-config
+COPY . /src
+WORKDIR /src/updater
+RUN cargo build --release --locked
+
+# git and ssh-keygen: commits and signatures. podman: only its client, test
+# builds run on the host through the socket.
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git openssh-client podman \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/updater/target/release/nova-updater /usr/bin/nova-updater
+VOLUME /data
+EXPOSE 8080
+ENTRYPOINT ["nova-updater"]
+CMD ["serve"]

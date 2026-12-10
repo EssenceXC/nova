@@ -354,6 +354,15 @@ impl Config {
     }
 
     /// Path of the local recipe tree, relative paths resolved against the root.
+    /// `--no-snapshot`
+    pub fn disable_snapshots(&mut self) {
+        let off = Some(toml::Value::Boolean(false));
+        match &mut self.nova.snapshots {
+            Some(s) => s.enabled = off,
+            None => self.nova.snapshots = Some(SnapshotConfig { enabled: off, keep: 10, subvolume: None, snapshot_dir: None }),
+        }
+    }
+
     pub fn local_recipes(&self) -> PathBuf {
         let p = &self.nova.local.path;
         if p.is_absolute() && self.paths.root != Path::new("/") && self.nova.local.path == default_local_path() {

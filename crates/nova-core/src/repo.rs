@@ -184,6 +184,14 @@ fn unsigned(repo: &RepoConfig) -> bool {
     repo.trust.as_deref() == Some("unsigned")
 }
 
+/// Extract the files of `commit` into the existing directory `dir`.
+pub fn export(git_dir: &Path, commit: &str, dir: &Path) -> Result<()> {
+    let tar_bytes = git_bytes(git_dir, &["archive", "--format=tar", commit])?;
+    let mut ar = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+    ar.set_preserve_permissions(true);
+    ar.unpack(dir).context("extracting repository checkout")
+}
+
 /// Extract `commit` into a fresh directory and swap it in atomically-ish
 /// (`<name>.new` → `<name>`).
 fn checkout(p: &RepoPaths, commit: &str) -> Result<()> {
@@ -192,10 +200,7 @@ fn checkout(p: &RepoPaths, commit: &str) -> Result<()> {
     util::remove_dir_all_if_exists(&new)?;
     util::remove_dir_all_if_exists(&old)?;
     fs::create_dir_all(&new)?;
-    let tar_bytes = git_bytes(&p.bare, &["archive", "--format=tar", commit])?;
-    let mut ar = tar::Archive::new(std::io::Cursor::new(tar_bytes));
-    ar.set_preserve_permissions(true);
-    ar.unpack(&new).context("extracting repository checkout")?;
+    export(&p.bare, commit, &new)?;
     if p.checkout.exists() {
         fs::rename(&p.checkout, &old)?;
     }

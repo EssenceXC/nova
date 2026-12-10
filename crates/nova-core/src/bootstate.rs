@@ -60,6 +60,10 @@ pub struct Kernel {
 pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
+    /// The kernel the next boot tests (GRUB's `next_entry`); only this one
+    /// can turn out as failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testing: Option<String>,
     #[serde(default, rename = "kernel")]
     pub kernels: Vec<Kernel>,
 }
@@ -114,7 +118,9 @@ impl State {
     /// `nova-kernel install`: a new kernel is `pending` (tested by the next
     /// boot) unless `good` is set (installer: it already booted the ISO).
     /// The first kernel ever also becomes the default, so that GRUB has
-    /// something to fall back to.
+    /// something to fall back to. When the default kernel itself is replaced
+    /// (rebuild, new release), another good kernel takes over until the
+    /// replacement has booted.
     pub fn install(&mut self, kver: &str, package: &str, good: bool, now: Datetime) {
         let status = if good { Status::Good } else { Status::Pending };
         match self.get_mut(kver) {
@@ -134,6 +140,15 @@ impl State {
         }
         if good || self.default.is_none() {
             self.default = Some(kver.into());
+        } else if self.default.as_deref() == Some(kver) {
+            if let Some(other) = self.newest(Status::Good) {
+                self.default = Some(other.kver.clone());
+            }
+        }
+        if !good && self.default.as_deref() != Some(kver) {
+            self.testing = Some(kver.into());
+        } else if self.testing.as_deref() == Some(kver) {
+            self.testing = None;
         }
         self.sort();
     }
@@ -142,6 +157,9 @@ impl State {
     /// by the newest remaining good kernel (or none).
     pub fn remove(&mut self, kver: &str) {
         self.kernels.retain(|k| k.kver != kver);
+        if self.testing.as_deref() == Some(kver) {
+            self.testing = None;
+        }
         if self.default.as_deref() == Some(kver) {
             self.default = self.newest(Status::Good).map(|k| k.kver.clone());
         }
@@ -168,6 +186,7 @@ impl State {
         }
         k.status = Status::Pending;
         k.attempts += 1;
+        self.testing = Some(kver.into());
         Ok(())
     }
 
@@ -181,6 +200,7 @@ impl State {
             self.install(running, &package_of(running), true, now);
             out.newly_good = Some(running.to_owned());
         }
+        let tested = self.testing.clone().filter(|_| next_entry.is_none_or(str::is_empty));
         for k in &mut self.kernels {
             if k.kver == running {
                 match k.status {
@@ -192,12 +212,15 @@ impl State {
                     Status::Good if healthy => k.last_good_boot = Some(now),
                     _ => {}
                 }
-            } else if k.status == Status::Pending && next_entry.is_none_or(str::is_empty) {
+            } else if k.status == Status::Pending && tested.as_ref() == Some(&k.kver) {
                 // The one-shot boot of this kernel was used up, yet another
                 // kernel is running: it did not boot.
                 k.status = Status::Failed;
                 out.newly_failed.push(k.kver.clone());
             }
+        }
+        if out.newly_failed.iter().chain(&out.newly_good).any(|k| Some(k) == self.testing.as_ref()) {
+            self.testing = None;
         }
         if let Some(g) = &out.newly_good {
             self.default = Some(g.clone());
@@ -208,6 +231,56 @@ impl State {
     pub fn failed(&self) -> Vec<&Kernel> {
         self.kernels.iter().filter(|k| k.status == Status::Failed).collect()
     }
+}
+
+/// An installed kernel package instance, as far as [`superseded`] cares.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstalledKernel {
+    /// Install DB key.
+    pub key: String,
+    pub package: String,
+    pub kver: String,
+    /// Installed by the current transaction (its state entry comes later).
+    pub new: bool,
+}
+
+/// The kernel release an installed package provides (`boot/vmlinuz-<kver>`).
+pub fn kver_of(files: &[crate::manifest::FileEntry]) -> Option<String> {
+    files.iter().find_map(|f| f.path.strip_prefix("boot/vmlinuz-")).map(str::to_owned)
+}
+
+/// DB keys of the kernels that are no longer kept (§4.4): everything except
+/// the running, the default, the newest pending, the new ones, the newest of
+/// every kernel package, and then the newest other ones that did not fail
+/// until `keep` kernels are kept.
+pub fn superseded(state: &State, installed: &[InstalledKernel], running: Option<&str>, keep: usize) -> Vec<String> {
+    let mut all: Vec<&InstalledKernel> = installed.iter().collect();
+    all.sort_by(|a, b| kver_cmp(&b.kver, &a.kver));
+    let status = |k: &InstalledKernel| state.get(&k.kver).map(|s| s.status);
+    let any_new = all.iter().any(|k| k.new);
+    let newest_pending = all.iter().find(|k| status(k) == Some(Status::Pending)).filter(|_| !any_new);
+    let mut kept: Vec<&InstalledKernel> = Vec::new();
+    let mut packages: Vec<&str> = Vec::new();
+    for k in &all {
+        let usable = k.new || status(k) != Some(Status::Failed);
+        let newest_of_package = usable && !packages.contains(&k.package.as_str());
+        if newest_of_package {
+            packages.push(&k.package);
+        }
+        if k.new || newest_of_package || Some(k.kver.as_str()) == running || Some(&k.kver) == state.default.as_ref()
+            || newest_pending.is_some_and(|p| p.key == k.key)
+        {
+            kept.push(k);
+        }
+    }
+    for k in &all {
+        // Not in the state: installed before nova-kernel managed it.
+        let good = matches!(status(k), None | Some(Status::Good | Status::Degraded));
+        if kept.len() < keep && good && !kept.contains(k) {
+            kept.push(k);
+        }
+    }
+    all.into_iter().filter(|k| !kept.contains(k)).map(|k| k.key.clone()).collect()
 }
 
 /// What [`State::bootok`] changed.
@@ -268,10 +341,14 @@ pub struct GrubInput<'a> {
     pub access: &'a str,
     /// Kernel command line.
     pub cmdline: &'a str,
-    /// Kernels whose `/boot/vmlinuz-<kver>` exists.
+    /// Kernels whose `/boot/vmlinuz-<kver>` exists, with modules in this root.
     pub present: &'a [String],
+    /// All of /boot, for the snapshots.
+    pub boot_kernels: &'a [String],
     /// Kernels with a fallback initramfs.
     pub fallback: &'a [String],
+    /// Newest last.
+    pub snapshots: &'a [crate::snapshot::Snapshot],
 }
 
 /// Escape for a single-quoted GRUB string.
@@ -294,6 +371,21 @@ fn entry(title: &str, id: &str, kver: &str, initrd: &str, g: &GrubInput<'_>, ind
     s
 }
 
+/// Whether the kernel reboots after a panic: the last `panic=` decides,
+/// 0 (the default) waits forever, a negative value reboots at once.
+pub fn reboots_on_panic(cmdline: &str) -> bool {
+    let last = cmdline.split_whitespace().filter_map(|a| a.strip_prefix("panic=")).next_back();
+    last.and_then(|v| v.parse::<i64>().ok()).is_some_and(|v| v != 0)
+}
+
+/// Command line of a kernel that is being tested: every failure must end in
+/// a reboot, since GRUB then starts the old kernel. dracut would otherwise
+/// wait in an emergency shell when it cannot find the root file system.
+fn testing_cmdline(cmdline: &str) -> String {
+    let panic = if reboots_on_panic(cmdline) { "" } else { " panic=10" };
+    format!("{cmdline}{panic} rd.shell=0 rd.emergency=reboot")
+}
+
 /// The menu of §3.3: default entry, testing entry for a pending kernel,
 /// "Advanced options" with every kernel (status label) and the fallback
 /// initramfs. Failed kernels are only listed under "Advanced options".
@@ -305,7 +397,8 @@ pub fn grub_entries(state: &State, g: &GrubInput<'_>) -> String {
     let mut unknown: Vec<&String> = g.present.iter().filter(|p| state.get(p).is_none()).collect();
     unknown.sort_by(|a, b| kver_cmp(b, a));
 
-    let mut s = String::new();
+    // GRUB itself cannot load the chosen kernel: start the first entry.
+    let mut s = String::from("set fallback=0\n");
     let top = state
         .default
         .as_deref()
@@ -318,7 +411,7 @@ pub fn grub_entries(state: &State, g: &GrubInput<'_>) -> String {
     for k in kernels.iter().filter(|k| k.status == Status::Pending && Some(k.kver.as_str()) != top) {
         let short = k.kver.split('-').next().unwrap_or(&k.kver);
         s += &entry(&format!("Favor Linux (new kernel {short}, testing)"), &entry_id(&k.kver), &k.kver,
-                    &format!("initramfs-{}.img", k.kver), g, "", g.cmdline);
+                    &format!("initramfs-{}.img", k.kver), g, "", &testing_cmdline(g.cmdline));
     }
     if kernels.is_empty() && unknown.is_empty() {
         return s;
@@ -336,7 +429,39 @@ pub fn grub_entries(state: &State, g: &GrubInput<'_>) -> String {
         s += &entry(&format!("Favor Linux {k}"), &format!("favor-adv-{k}"), k, &format!("initramfs-{k}.img"), g, "\t", g.cmdline);
     }
     let _ = writeln!(s, "}}");
+    let usable: Vec<_> = g.snapshots.iter().rev().filter_map(|n| Some((n, n.kernel.as_deref().filter(|k| g.boot_kernels.iter().any(|b| b == k))?))).collect();
+    if !usable.is_empty() {
+        let _ = writeln!(s, "submenu 'Snapshots' --id 'favor-snapshots' {{");
+        for (n, kver) in usable {
+            let when = n.created.to_string().replace('T', " ");
+            let when = when.get(..16).unwrap_or(&when).to_owned();
+            s += &entry(&format!("{}  ({when}, kernel {kver})  before: {}", n.name, n.command.chars().take(40).collect::<String>()), &format!("favor-snap-{}", n.name), kver,
+                        &format!("initramfs-{kver}.img"), g, "\t", &snapshot_cmdline(g.cmdline, &n.name));
+        }
+        let _ = writeln!(s, "}}");
+    }
     s
+}
+
+/// Boot the read-only snapshot `name` under a tmpfs overlay.
+fn snapshot_cmdline(cmdline: &str, name: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut found = false;
+    for a in cmdline.split_whitespace() {
+        if let Some(flags) = a.strip_prefix("rootflags=") {
+            let f: Vec<String> = flags.split(',').filter(|f| !f.starts_with("subvol=") && !f.starts_with("subvolid=")).map(str::to_owned).collect();
+            out.push(format!("rootflags={}", [vec![format!("subvol=@snapshots/{name}")], f].concat().join(",")));
+            found = true;
+        } else if a != "rw" {
+            out.push(a.to_owned());
+        }
+    }
+    if !found {
+        out.push(format!("rootflags=subvol=@snapshots/{name}"));
+    }
+    out.push("ro".into());
+    out.push(format!("{}{name}", crate::snapshot::PARAM));
+    out.join(" ")
 }
 
 /// Kernels whose `boot/vmlinuz-<kver>` exists below `root`.
@@ -378,7 +503,7 @@ mod tests {
     }
 
     fn g<'a>(present: &'a [String], fallback: &'a [String]) -> GrubInput<'a> {
-        GrubInput { boot_prefix: "", access: "insmod ext2\nsearch --no-floppy --fs-uuid --set=root abcd\n", cmdline: "root=UUID=x rw panic=10", present, fallback }
+        GrubInput { boot_prefix: "", access: "insmod ext2\nsearch --no-floppy --fs-uuid --set=root abcd\n", cmdline: "root=UUID=x rw panic=10", present, boot_kernels: present, fallback, snapshots: &[] }
     }
 
     #[test]
@@ -415,6 +540,14 @@ mod tests {
         assert_eq!(sick.bootok("6.18.4-favor", None, false, t("2026-12-07T15:00:00Z")), BootOk::default());
         assert_eq!(sick.default.as_deref(), Some("6.18.3-favor"));
 
+        // A second new kernel before the reboot: only the tested one can fail.
+        let mut two = s.clone();
+        two.install("6.18.5-favor", "linux", false, t("2026-12-07T14:40:00Z"));
+        let r = two.bootok("6.18.3-favor", None, true, t("2026-12-07T15:00:00Z"));
+        assert_eq!(r.newly_failed, ["6.18.5-favor"]);
+        assert_eq!(two.get("6.18.4-favor").unwrap().status, Status::Pending, "never tried");
+        assert_eq!(two.testing, None);
+
         // Retry and set-default rules.
         bad.retry("6.18.4-favor").unwrap();
         assert_eq!(bad.get("6.18.4-favor").unwrap().attempts, 2);
@@ -425,6 +558,72 @@ mod tests {
         // Removing the default falls back to the newest good kernel.
         ok.remove("6.18.4-favor");
         assert_eq!(ok.default.as_deref(), Some("6.18.3-favor"));
+    }
+
+    #[test]
+    fn replacing_the_default_kernel_tests_it_again() {
+        let mut s = State::default();
+        s.install("7.3.8-favor", "linux", true, t("2026-12-01T00:00:00Z"));
+        // The only kernel: nothing to fall back to.
+        let mut only = s.clone();
+        only.install("7.3.8-favor", "linux", false, t("2026-12-02T00:00:00Z"));
+        assert_eq!((only.default.as_deref(), only.testing.as_deref()), (Some("7.3.8-favor"), None));
+        s.install("7.3.7-favor", "linux", true, t("2026-11-01T00:00:00Z"));
+        s.set_default("7.3.8-favor", false).unwrap();
+        s.install("7.3.8-favor", "linux", false, t("2026-12-02T00:00:00Z"));
+        assert_eq!((s.default.as_deref(), s.testing.as_deref()), (Some("7.3.7-favor"), Some("7.3.8-favor")));
+    }
+
+    #[test]
+    fn panic_parameter() {
+        assert!(reboots_on_panic("root=x panic=10 quiet") && reboots_on_panic("panic=-1") && reboots_on_panic("panic=0 panic=5"));
+        assert!(!reboots_on_panic("root=x quiet") && !reboots_on_panic("panic=10 panic=0") && !reboots_on_panic("oops=panic"));
+        assert_eq!(testing_cmdline("root=x panic=0"), "root=x panic=0 panic=10 rd.shell=0 rd.emergency=reboot");
+        assert!(testing_cmdline("root=x panic=5").starts_with("root=x panic=5 rd.shell=0"));
+    }
+
+    #[test]
+    fn snapshot_entries() {
+        let mut s = State::default();
+        s.install("7.3.8-favor", "linux", true, t("2026-12-01T00:00:00Z"));
+        let snap = |n: u64, k: &str| crate::snapshot::Snapshot { name: format!("nova-{n}-pre"), created: t("2026-12-06T14:02:00Z"), transaction: n, command: "nova upgrade".into(), kernel: Some(k.into()) };
+        let snaps = [snap(1, "7.3.8-favor"), snap(2, "7.3.8-favor"), snap(3, "7.0.0-favor")];
+        let present = ["7.3.8-favor".to_owned()];
+        let gi = GrubInput { snapshots: &snaps, cmdline: "root=UUID=x rootflags=subvol=@,noatime rw panic=10", ..g(&present, &[]) };
+        let m = grub_entries(&s, &gi);
+        let order: Vec<_> = m.match_indices("favor-snap-").map(|(i, _)| &m[i..i + 22]).collect();
+        assert_eq!(order, ["favor-snap-nova-2-pre'", "favor-snap-nova-1-pre'"], "newest first, only with a kernel");
+        assert!(m.contains("root=UUID=x rootflags=subvol=@snapshots/nova-2-pre,noatime panic=10 ro nova.snapshot=nova-2-pre\n"), "{m}");
+        assert!(m.contains("(2026-12-06 14:02, kernel 7.3.8-favor)"));
+        assert_eq!(snapshot_cmdline("root=x rw", "n"), "root=x rootflags=subvol=@snapshots/n ro nova.snapshot=n");
+    }
+
+    #[test]
+    fn kept_kernels() {
+        let k = |v: &str, new: bool| InstalledKernel { key: format!("linux@{v}"), package: "linux".into(), kver: format!("{v}-favor"), new };
+        let mut s = State::default();
+        for v in ["7.3.1-favor", "7.3.2-favor", "7.3.3-favor", "7.3.4-favor"] {
+            s.install(v, "linux", true, t("2026-12-01T00:00:00Z"));
+        }
+        let mut inst: Vec<_> = ["7.3.1", "7.3.2", "7.3.3", "7.3.4"].map(|v| k(v, false)).to_vec();
+        inst.push(k("7.3.5", true));
+        // new, default and one more good one
+        assert_eq!(superseded(&s, &inst, Some("7.3.4-favor"), 3), ["linux@7.3.2", "linux@7.3.1"]);
+        // The running and the default kernel stay whatever `keep` says.
+        s.set_default("7.3.1-favor", false).unwrap();
+        assert_eq!(superseded(&s, &inst, Some("7.3.2-favor"), 1), ["linux@7.3.4", "linux@7.3.3"]);
+        // Failed and superseded pending kernels go, others stay.
+        let mut s = State::default();
+        s.install("7.3.1-favor", "linux", true, t("2026-12-01T00:00:00Z"));
+        s.install("7.3.2-favor", "linux", false, t("2026-12-01T00:00:00Z"));
+        s.bootok("7.3.1-favor", None, true, t("2026-12-01T00:00:00Z"));
+        s.install("7.3.3-favor", "linux", false, t("2026-12-01T00:00:00Z"));
+        let inst = vec![k("7.3.1", false), k("7.3.2", false), k("7.3.3", false), k("7.3.4", true)];
+        assert_eq!(superseded(&s, &inst, Some("7.3.1-favor"), 3), ["linux@7.3.3", "linux@7.3.2"]);
+        // The newest kernel of another package stays.
+        let mut inst = inst;
+        inst.push(InstalledKernel { key: "linux-lts@6.12.1".into(), package: "linux-lts".into(), kver: "6.12.1-favor-lts".into(), new: false });
+        assert!(!superseded(&s, &inst, None, 1).contains(&"linux-lts@6.12.1".to_owned()));
     }
 
     #[test]
@@ -462,6 +661,9 @@ mod tests {
         let titles: Vec<&str> = m.lines().filter(|l| l.trim_start().starts_with("menuentry")).collect();
         assert!(titles[0].starts_with("menuentry 'Favor Linux' ") && titles[0].contains("--id 'favor-6.18.3-favor'"));
         assert!(titles[1].contains("'Favor Linux (new kernel 6.18.4, testing)'") && titles[1].contains("--id 'favor-6.18.4-favor'"));
+        assert!(m.starts_with("set fallback=0\n"));
+        assert_eq!(m.matches("rd.shell=0 rd.emergency=reboot").count(), 1, "only the entry under test");
+        assert_eq!(testing_cmdline("root=x"), "root=x panic=10 rd.shell=0 rd.emergency=reboot");
         assert!(m.contains("submenu 'Advanced options for Favor Linux'"));
         assert!(titles.iter().any(|t| t.contains("6.18.4-favor  [pending]")));
         assert!(titles.iter().any(|t| t.contains("6.18.3-favor  (fallback initramfs)")));

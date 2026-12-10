@@ -1,0 +1,7 @@
+repo.essencexc.dev {
+	reverse_proxy git-http:8080
+}
+
+updater.essencexc.dev {
+	reverse_proxy updater:8080
+}

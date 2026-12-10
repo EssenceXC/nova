@@ -1,0 +1,11 @@
+<div class="scroll"><table>
+<thead><tr><th>Package</th><th>Version</th><th>State</th><th>Notes</th><th>Updated</th></tr></thead>
+<tbody>
+{% for r in rows %}<tr>
+  <td>{% if r.bulk %}<label class="pick"><input type="checkbox" name="id" value="{{ r.id }}" form="bulk"> <span class="sr">Select {{ r.package }}</span></label>{% endif %}<a href="/proposals/{{ r.id }}">{{ r.package }}</a></td>
+  <td class="ver">{{ r.old }} → <strong>{{ r.new }}</strong></td>
+  <td><span class="state {{ r.state_class }}">{{ r.state }}</span></td>
+  <td>{% for b in r.badges %}<span class="badge {{ b.class }}">{{ b.text }}</span> {% endfor %}</td>
+  <td class="num">{{ r.updated }}</td>
+</tr>{% endfor %}
+</tbody></table></div>

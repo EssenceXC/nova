@@ -764,6 +764,7 @@ impl<'a> Linter<'a> {
             ("build.install_args", &b.install_args),
             ("build.cflags_append", &b.cflags_append),
             ("build.ldflags_append", &b.ldflags_append),
+            ("build.cargo_fetch", &b.cargo_fetch),
             ("build.cargo_bins", &b.cargo_bins),
             ("build.go_bins", &b.go_bins),
             ("build.go_packages", &b.go_packages),

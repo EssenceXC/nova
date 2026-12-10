@@ -11,6 +11,7 @@ use nova_core::db::{Db, Reason};
 use nova_core::manifest::{FileType, Origin};
 use nova_core::options::OptionSet;
 use nova_core::package::{self, PackageInput};
+use nova_core::resolve::{Planner, Recipes, Source};
 use nova_core::tx::{self, Op, Tx, TxState};
 use nova_recipe::vars::{BuildEnv, Vars};
 
@@ -39,10 +40,17 @@ fn make_package(cfg: &Config, work: &Path, version: &str, conf: &str) -> std::pa
     symlink("libhello.so.1", dest.join("lib/libhello.so")).unwrap();
     fs::write(dest.join("lib/libhello.la"), "libtool").unwrap();
     fs::write(dest.join("etc/hello.conf"), conf).unwrap();
+    fs::create_dir_all(dest.join("etc/init.d")).unwrap();
+    fs::create_dir_all(dest.join("etc/runlevels/default")).unwrap();
+    for svc in if version == "1.0" { &["greet"][..] } else { &["greet", "greet2"] } {
+        fs::write(dest.join("etc/init.d").join(svc), "#!/usr/bin/openrc-run\n").unwrap();
+        symlink(format!("/etc/init.d/{svc}"), dest.join("etc/runlevels/default").join(svc)).unwrap();
+    }
     if version == "1.0" {
         fs::write(dest.join("usr/bin/only-in-v1"), "x").unwrap();
     }
-    let r = recipe(version, "");
+    let licenses = work.join("LICENSES").exists();
+    let r = recipe(version, if licenses { "[install]\nlicenses = [\"LICENSES/*\"]\n" } else { "" });
     let env = BuildEnv { srcdir: work.display().to_string(), destdir: dest.display().to_string(), filesdir: rdir.join("files").display().to_string(), ..BuildEnv::default() };
     let vars = Vars::for_recipe(&r, &env);
     package::create(
@@ -106,6 +114,19 @@ fn package_install_upgrade_remove_rollback() {
     assert_eq!(fs::read_to_string(root.join("usr/bin/hello")).unwrap(), "#!/bin/sh\necho 1.0\n");
     assert!(root.join("usr/bin/only-in-v1").exists());
 
+    // unowned files: single files, whole directories, not the generated ones
+    let unowned = || nova_core::maint::unowned(&root, &Db::new(&cfg.paths.db).load_all().unwrap(), &["/usr".into()]).unwrap();
+    assert_eq!(unowned(), Vec::<String>::new());
+    fs::create_dir_all(root.join("usr/lib/old/sub")).unwrap();
+    fs::write(root.join("usr/lib/old/sub/a"), "x").unwrap();
+    fs::create_dir_all(root.join("usr/share/info")).unwrap();
+    fs::write(root.join("usr/share/info/dir"), "x").unwrap();
+    fs::write(root.join("usr/bin/stray"), "x").unwrap();
+    assert_eq!(unowned(), ["usr/bin/stray", "usr/lib/old/"]);
+    fs::remove_dir_all(root.join("usr/lib/old")).unwrap();
+    fs::remove_dir_all(root.join("usr/share")).unwrap();
+    fs::remove_file(root.join("usr/bin/stray")).unwrap();
+
     // user edits the config, then upgrade: edit kept, new version as .novanew
     fs::write(root.join("etc/hello.conf"), "setting = mine\n").unwrap();
     let t2 = install(&cfg, &v2);
@@ -137,6 +158,20 @@ fn package_install_upgrade_remove_rollback() {
     assert!(root.join("usr/bin/hello").exists());
     assert!(t1 < t2 && t2 < t3);
     assert_eq!(tx::history(&cfg).unwrap().len(), 5);
+}
+
+#[test]
+fn license_globs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    fs::create_dir_all(tmp.path().join("LICENSES/deprecated")).unwrap();
+    for l in ["MIT.txt", "LGPL-2.1-or-later.txt"] {
+        fs::write(tmp.path().join("LICENSES").join(l), l).unwrap();
+    }
+    let meta = nova_core::archive::read_meta(&make_package(&cfg, tmp.path(), "1.0", "")).unwrap();
+    let mut found: Vec<&str> = meta.files.iter().filter_map(|f| f.path.strip_prefix("usr/share/licenses/hello/")).collect();
+    found.sort();
+    assert_eq!(found, ["LGPL-2.1-or-later.txt", "MIT.txt"]);
 }
 
 #[test]
@@ -279,4 +314,136 @@ fn rollback_to_reverses_everything_after() {
     install(&cfg, &v2);
     tx::rollback_to(&cfg, anchor, &mut Vec::new()).unwrap();
     assert_eq!(Db::new(&cfg.paths.db).get("hello").unwrap().unwrap().manifest.package.version, "1.0");
+}
+
+/// Package a minimal kernel `version-release` (an installonly package).
+fn make_kernel(cfg: &Config, work: &Path, version: &str, release: u32) -> std::path::PathBuf {
+    let dest = work.join(format!("kdest-{version}-{release}"));
+    let rdir = work.join("recipe/linux");
+    fs::create_dir_all(rdir.join("files")).unwrap();
+    fs::write(rdir.join("recipe.toml"), "x").unwrap();
+    let modules = dest.join(format!("usr/lib/modules/{version}-favor"));
+    fs::create_dir_all(dest.join("boot")).unwrap();
+    fs::create_dir_all(&modules).unwrap();
+    fs::write(dest.join(format!("boot/vmlinuz-{version}-favor")), format!("{version}-{release}")).unwrap();
+    fs::write(modules.join("modules.order"), "x").unwrap();
+    let r = nova_recipe::parse_recipe(&format!(
+        "[package]\nname = \"linux\"\nversion = \"{version}\"\nrelease = {release}\ndescription = \"Kernel\"\nlicense = \"GPL-2.0-only\"\ninstallonly = true\n\
+         [[source]]\nurl = \"https://example.org/linux.tar.gz\"\nsha256 = \"{}\"\n[build]\nsystem = \"custom\"\n\
+         [[build.steps]]\nphase = \"build\"\ncmd = [\"true\"]\n\
+         {}",
+        "0".repeat(64),
+        if release == 2 { "[[hooks.post_install]]\nrun = [\"/usr/bin/nova-kernel\", \"install\", \"${version}-favor\"]\n" } else { "" }
+    ))
+    .unwrap();
+    let env = BuildEnv { srcdir: work.display().to_string(), destdir: dest.display().to_string(), filesdir: rdir.join("files").display().to_string(), ..BuildEnv::default() };
+    let vars = Vars::for_recipe(&r, &env);
+    package::create(
+        &PackageInput {
+            cfg, recipe: &r, recipe_dir: &rdir, repo: "test", variant: Variant::Native, options: &OptionSet::new(), destdir: &dest, vars: &vars,
+            runtime_deps: vec![], source_hashes: vec!["0".repeat(64)], source_date_epoch: 1_700_000_000, origin: Origin::Source,
+        },
+        &mut std::io::sink(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn kernels_side_by_side() {
+    use nova_core::bootstate::State;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let root = cfg.paths.root.clone();
+    let keys = || Db::new(&cfg.paths.db).load_all().unwrap().into_iter().map(|i| i.key).collect::<Vec<_>>();
+    let image = |v: &str| fs::read_to_string(root.join(format!("boot/vmlinuz-{v}-favor"))).ok();
+    let good = |v: &str| {
+        // What `nova-kernel` does after a successful boot.
+        let mut s = State::load(&root).unwrap();
+        s.install(&format!("{v}-favor"), "linux", true, "2026-12-01T00:00:00Z".parse().unwrap());
+        s.save(&root).unwrap();
+    };
+
+    install(&cfg, &make_kernel(&cfg, tmp.path(), "7.3.8", 1));
+    good("7.3.8");
+    let fallback = || nova_core::maint::doctor(&cfg).into_iter().find(|f| f.check == "kernel fallback").unwrap().ok;
+    assert!(!fallback());
+    fs::create_dir_all(root.join("etc/nova/kernel")).unwrap();
+    fs::write(root.join("etc/nova/kernel/cmdline"), "root=UUID=x rw panic=10\n").unwrap();
+    assert!(fallback());
+    let t9 = install(&cfg, &make_kernel(&cfg, tmp.path(), "7.3.9", 1));
+    good("7.3.9");
+    assert_eq!(keys(), ["linux@7.3.8", "linux@7.3.9"]);
+
+    // A new release of the same version replaces it instead of conflicting.
+    // The install hook runs (it fails here: the root has no nova-kernel).
+    let mut out = Vec::new();
+    let mut t = Tx::begin(&cfg, "test", &mut out).unwrap();
+    let rel2 = t.id();
+    t.apply(vec![Op::Install { file: make_kernel(&cfg, tmp.path(), "7.3.9", 2), reason: Reason::Explicit, repo: "test".into() }]).unwrap();
+    assert!(t.finish().is_err());
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("post_install hook `/usr/bin/nova-kernel install 7.3.9-favor`"), "{out}");
+    assert_eq!(keys(), ["linux@7.3.8", "linux@7.3.9"]);
+    assert_eq!(image("7.3.9").as_deref(), Some("7.3.9-2"));
+    tx::rollback(&cfg, rel2, &mut Vec::new()).unwrap();
+    assert_eq!(image("7.3.9").as_deref(), Some("7.3.9-1"));
+    assert_eq!(image("7.3.8").as_deref(), Some("7.3.8-1"));
+
+    // The fourth kernel pushes out the oldest; 7.3.10 sorts after 7.3.9.
+    install(&cfg, &make_kernel(&cfg, tmp.path(), "7.3.10", 1));
+    good("7.3.10");
+    let t11 = install(&cfg, &make_kernel(&cfg, tmp.path(), "7.3.11", 1));
+    assert_eq!(keys(), ["linux@7.3.10", "linux@7.3.11", "linux@7.3.9"]);
+    assert_eq!(image("7.3.8"), None);
+    assert!(!root.join("usr/lib/modules/7.3.8-favor").exists());
+    assert_eq!(Db::new(&cfg.paths.db).get("linux").unwrap().unwrap().key, "linux@7.3.11", "newest by version");
+
+    // `nova upgrade` compares only the newest version with the recipe.
+    let upgradable = |version: &str| {
+        let dir = tmp.path().join(format!("repo-{version}/core/linux"));
+        fs::create_dir_all(dir.join("files")).unwrap();
+        fs::write(dir.join("recipe.toml"), format!(
+            "[package]\nname = \"linux\"\nversion = \"{version}\"\nrelease = 1\ndescription = \"Kernel\"\nlicense = \"GPL-2.0-only\"\ninstallonly = true\n\
+             [build]\nsystem = \"custom\"\n[[build.steps]]\nphase = \"build\"\ncmd = [\"true\"]\n")).unwrap();
+        let index = nova_recipe::RepoIndex::load(&tmp.path().join(format!("repo-{version}"))).unwrap();
+        assert_eq!(index.recipes.len(), 1, "{:?}", index.failures);
+        let recipes = Recipes { sources: vec![Source { name: "t".into(), priority: 1, index, unsigned: false }], problems: vec![] };
+        let installed = Db::new(&cfg.paths.db).load_all().unwrap();
+        Planner {
+            cfg: &cfg, recipes: &recipes, installed: &installed, assume: Default::default(), cli_options: Default::default(),
+            rebuild: false, run_checks: false, binary_cli: None,
+        }
+        .upgradable()
+    };
+    assert_eq!(upgradable("7.3.11"), Vec::<String>::new());
+    assert_eq!(upgradable("7.3.12"), ["linux"]);
+
+    // Rolling back restores exactly that set, the removed kernel included.
+    tx::rollback(&cfg, t11, &mut Vec::new()).unwrap();
+    assert_eq!(keys(), ["linux@7.3.10", "linux@7.3.8", "linux@7.3.9"]);
+    assert_eq!(image("7.3.8").as_deref(), Some("7.3.8-1"));
+    // An older install is rolled back without touching the other versions.
+    tx::rollback(&cfg, t9, &mut Vec::new()).unwrap();
+    assert_eq!(keys(), ["linux@7.3.10", "linux@7.3.8"]);
+}
+
+#[test]
+fn disabled_services_stay_disabled() {
+    use nova_core::service;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    let root = cfg.paths.root.clone();
+    let list = || service::list(&root, &Db::new(&cfg.paths.db).load_all().unwrap());
+    install(&cfg, &make_package(&cfg, tmp.path(), "1.0", ""));
+    assert_eq!(list(), [service::Service { name: "greet".into(), package: "hello".into(), enabled: vec!["default".into()], suggested: Some("default".into()) }]);
+    service::disable(&root, "greet", None).unwrap();
+    install(&cfg, &make_package(&cfg, tmp.path(), "2.0", ""));
+    let s = list();
+    assert!(s[0].enabled.is_empty(), "{s:?}");
+    assert_eq!(s[1].enabled, ["default"], "new services are enabled as shipped");
+    assert!(!root.join("etc/runlevels/default/greet.nova-tmp").exists());
+    // enabled again: upgrades keep that as well
+    service::enable(&root, "greet", "default").unwrap();
+    install(&cfg, &make_package(&cfg, tmp.path(), "3.0", ""));
+    assert_eq!(list()[0].enabled, ["default"]);
 }

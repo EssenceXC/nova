@@ -54,6 +54,14 @@ enum Cmd {
     Retry { kver: String },
     /// Rebuild every initramfs and the GRUB config
     Regenerate,
+    /// Rebuild only the GRUB config
+    Menu,
+    /// Options set by the fragments in /etc/nova/kernel/config.d, compared
+    /// with the newest installed kernel
+    Config {
+        #[arg(default_value = "linux")]
+        package: String,
+    },
     /// Print the GRUB menu entries (called by /etc/grub.d/10_favor)
     #[command(hide = true)]
     GrubEntries {
@@ -131,8 +139,11 @@ impl Sys<'_> {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// GRUB is installed on the disk: /boot/grub has more than the empty
+    /// directory of the `grub` package and the `grubenv` written here.
     fn grub_ready(&self) -> bool {
-        self.path("boot/grub").is_dir() && self.has("/usr/bin/grub-mkconfig")
+        let used = fs::read_dir(self.path("boot/grub")).is_ok_and(|d| d.flatten().any(|e| e.file_name() != "grubenv"));
+        used && self.has("/usr/bin/grub-mkconfig")
     }
 
     fn initramfs(&self, kver: &str, fallback: bool) -> Result<()> {
@@ -154,7 +165,7 @@ impl Sys<'_> {
             return Ok(());
         }
         if !self.grub_ready() {
-            println!("note: GRUB is not set up (no /boot/grub), menu not regenerated");
+            println!("note: GRUB is not set up (nothing in /boot/grub), menu not regenerated");
             return Ok(());
         }
         self.run(&["/usr/bin/grub-mkconfig", "-o", "/boot/grub/grub.cfg"])
@@ -244,7 +255,6 @@ fn run(cli: &Cli) -> Result<()> {
                 bail!("/boot/vmlinuz-{kver} does not exist");
             }
             let mut state = State::load(root)?;
-            let old_default = state.default.clone();
             state.install(kver, package.as_deref().unwrap_or(&bootstate::package_of(kver)), *good, util::toml_datetime_now());
             sys.initramfs(kver, false)?;
             state.save(root)?;
@@ -253,11 +263,12 @@ fn run(cli: &Cli) -> Result<()> {
             }
             sys.grub_config()?;
             sys.sync_default(&state)?;
-            match old_default.filter(|d| !*good && d != kver) {
+            match state.default.as_ref().filter(|_| state.testing.as_ref() == Some(kver)) {
                 Some(d) => {
                     sys.grubenv_set("next_entry", &bootstate::entry_id(kver))?;
                     println!("Kernel {kver} installed. It will be tested on the next boot; {d} stays the default until then.");
                 }
+                None if !*good => println!("Kernel {kver} installed and set as default; there is no other good kernel to fall back to."),
                 None => println!("Kernel {kver} installed and set as default."),
             }
         }
@@ -269,6 +280,9 @@ fn run(cli: &Cli) -> Result<()> {
                 }
             }
             state.remove(kver);
+            if sys.grubenv_get("next_entry") == Some(bootstate::entry_id(kver)) {
+                sys.grubenv_set("next_entry", "")?;
+            }
             for fb in [false, true] {
                 let _ = fs::remove_file(bootstate::initramfs(root, kver, fb));
             }
@@ -277,7 +291,43 @@ fn run(cli: &Cli) -> Result<()> {
             sys.grub_config()?;
             sys.sync_default(&state)?;
         }
+        Cmd::Config { package } => {
+            let state = State::load(root)?;
+            let newest = state.kernels.iter().filter(|k| &k.package == package).max_by(|a, b| bootstate::kver_cmp(&a.kver, &b.kver));
+            let built = newest.map(|k| sys.path(&format!("boot/config-{}", k.kver)));
+            let options = nova_core::kernel::effective_fragments(root, package, built.as_deref())?;
+            if options.is_empty() {
+                println!("no options in /etc/nova/kernel/config.d/*.config, {package} uses the distribution's config");
+            }
+            let mut differs = false;
+            for o in &options {
+                let note = match &o.built {
+                    Some(b) if b != &o.value => {
+                        differs = true;
+                        format!("  (installed kernel: {b})")
+                    }
+                    _ => String::new(),
+                };
+                println!("{}={}  {}{note}", o.name, o.value, o.file.file_name().unwrap_or_default().to_string_lossy());
+            }
+            if let (true, Some(k)) = (differs, newest) {
+                println!("{} was built without some of these options; `nova rebuild {package}` applies them", k.kver);
+            }
+        }
+        Cmd::Menu => {
+            let state = State::load(root)?;
+            sys.grub_config()?;
+            sys.sync_default(&state)?;
+            // A pending one-shot entry may not exist in a restored root.
+            if sys.grubenv_get("next_entry").is_some_and(|e| !e.is_empty() && state.testing.as_deref().map(bootstate::entry_id) != Some(e)) {
+                sys.grubenv_set("next_entry", "")?;
+            }
+        }
         Cmd::Bootok => {
+            if let Some(s) = nova_core::snapshot::booted_snapshot() {
+                println!("nova-kernel: snapshot {s} booted, boot state not changed");
+                return Ok(());
+            }
             let mut state = State::load(root)?;
             let running = running_kernel()?;
             let next = sys.grubenv_get("next_entry");
@@ -350,9 +400,12 @@ fn run(cli: &Cli) -> Result<()> {
                 Err(_) if !root_device.is_empty() => format!("root={root_device} rw"),
                 Err(_) => bail!("{} is missing", bootstate::CMDLINE_FILE),
             };
-            let present = bootstate::present_kernels(root)?;
+            let boot_kernels = bootstate::present_kernels(root)?;
+            // A restored root may lack the modules of newer kernels.
+            let present: Vec<String> = boot_kernels.iter().filter(|k| sys.path(&format!("usr/lib/modules/{k}")).is_dir()).cloned().collect();
+            let snapshots = nova_core::snapshot::load(root)?;
             let fallback: Vec<String> = present.iter().filter(|k| bootstate::initramfs(root, k, true).exists()).cloned().collect();
-            let menu = bootstate::grub_entries(&state, &GrubInput { boot_prefix, access, cmdline: &cmdline, present: &present, fallback: &fallback });
+            let menu = bootstate::grub_entries(&state, &GrubInput { boot_prefix, access, cmdline: &cmdline, present: &present, boot_kernels: &boot_kernels, fallback: &fallback, snapshots: &snapshots });
             std::io::stdout().write_all(menu.as_bytes())?;
             if !state.failed().is_empty() {
                 for k in state.failed() {

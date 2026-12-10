@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Overview{% endblock %}
+{% block content %}
+<h1>Overview</h1>
+<dl class="tiles">
+  {% for t in tiles %}
+  <div{% if t.bad %} class="bad"{% endif %}><dt>{{ t.label }}</dt><dd>{% if let Some(h) = t.href %}<a href="{{ h }}">{{ t.value }}</a>{% else %}{{ t.value }}{% endif %}</dd></div>
+  {% endfor %}
+</dl>
+<h2>Ready for a decision</h2>
+{% if rows.is_empty() %}<p class="empty">Nothing to decide. New versions appear here once they are verified{% if builds %} and built{% endif %}.</p>
+{% else %}{% include "table.html" %}{% endif %}
+{% if !errors.is_empty() %}
+<h2>Checks that failed</h2>
+<table><thead><tr><th>Package</th><th>Error</th><th>Time</th></tr></thead><tbody>
+{% for r in errors %}<tr><td><a href="/packages/{{ r.name }}">{{ r.name }}</a></td><td class="wrap">{{ r.error }}</td><td class="num">{{ r.at }}</td></tr>{% endfor %}
+</tbody></table>
+{% endif %}
+{% endblock %}

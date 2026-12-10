@@ -2,7 +2,7 @@
 //!
 //! The comparison follows pacman's `vercmp` (an RPM `rpmvercmp` derivative)
 //! and adds RPM's `~` rule: a tilde sorts before everything, even the end of
-//! the string, so `1.0~rc1 < 1.0`.
+//! the string, so `1.0~rc1 < 1.0`, and patch levels: `1.0 < 1.0p1`, `1.0 < 1.0a`.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -99,7 +99,18 @@ pub fn vercmp(a: &str, b: &str) -> Ordering {
         }
     }
 
+    // A patch level is newer than the release it patches, unlike in pacman
+    // (sudo 1.9.17p2 > 1.9.17, tmux 3.8a > 3.8): `p` and a digit or one last
+    // letter, directly after a digit.
+    let patch_level = |s: &[u8], k: usize| {
+        k > 0 && s[k - 1].is_ascii_digit() && match at(s, k + 1) {
+            None => at(s, k).is_some_and(|c| c.is_ascii_lowercase()),
+            Some(c) => at(s, k) == Some(b'p') && c.is_ascii_digit(),
+        }
+    };
     match (at(a, i), at(b, j)) {
+        (None, Some(_)) if patch_level(b, j) => Ordering::Less,
+        (Some(_), None) if patch_level(a, i) => Ordering::Greater,
         (None, None) => Ordering::Equal,
         // A remaining alpha string never beats an empty string (1.0rc < 1.0),
         // anything else remaining is newer (1.0.1 > 1.0).
@@ -305,6 +316,14 @@ mod tests {
 
     /// pacman's test/util/vercmptest.sh plus `~` cases.
     #[test]
+    fn patch_levels_are_newer() {
+        for (a, b) in [("1.9.17", "1.9.17p1"), ("1.9.17p1", "1.9.17p2"), ("1.9.17p2", "1.9.18"), ("4.2.8p9", "4.2.8p18"), ("1.0pre1", "1.0"), ("3.8", "3.8a"), ("3.8a", "3.8b"), ("3.8a", "3.9"), ("1.0b1", "1.0")] {
+            assert_eq!(vercmp(a, b), Ordering::Less, "{a} < {b}");
+            assert_eq!(vercmp(b, a), Ordering::Greater, "{b} > {a}");
+        }
+    }
+
+    #[test]
     fn pacman_vercmp_table() {
         let cases: &[(&str, &str, i32)] = &[
             ("1.5.0", "1.5.0", 0),
@@ -322,9 +341,9 @@ mod tests {
             ("1.1-1", "1.1", 0),
             ("1.0-1", "1.1", -1),
             ("1.1-1", "1.0", 1),
-            ("1.5b-1", "1.5-1", -1),
-            ("1.5b", "1.5", -1),
-            ("1.5b-1", "1.5", -1),
+            ("1.5b-1", "1.5-1", 1),   // this and the next two: not like pacman, a letter release
+            ("1.5b", "1.5", 1),
+            ("1.5b-1", "1.5", 1),
             ("1.5b", "1.5.1", -1),
             ("1.0a", "1.0alpha", -1),
             ("1.0alpha", "1.0b", -1),
@@ -363,7 +382,7 @@ mod tests {
             // numeric details
             ("1.010", "1.9", 1),
             ("1.001", "1.1", 0),
-            ("9.9p1", "9.9", -1),
+            ("9.9p1", "9.9", 1), // not like pacman: a patch level
             ("9.9p1", "9.10", -1),
             ("6.18.4", "6.18.10", -1),
             ("1.2.a", "1.2.1", -1),

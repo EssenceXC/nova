@@ -253,15 +253,19 @@ fn shipped_recipes_only_have_the_known_warnings() {
     assert!(index.recipes.len() >= 2);
     for d in lint_repo(&index) {
         let in_recipe = |r: &str| d.file.as_ref().is_some_and(|f| f.ends_with(format!("{r}/recipe.toml")));
-        // DSA-1024 upstream keys: zlib, bash, readline, tar, file, bison, intltool;
-        // gcc's primary key; dejagnu's v3 signature
-        let expected = (d.code == "W003" && ["zlib", "gcc", "bash", "readline", "tar", "file", "bison", "dejagnu", "intltool", "nghttp2", "cpio"].iter().any(|r| in_recipe(r)))
-            // scripts in files/: gcc's toolchain sanity check, tzdata's zic loop
-            || (d.code == "W020" && (in_recipe("gcc") || in_recipe("tzdata")))
+        // Weak signatures (mostly DSA-1024 keys of the 2000s) need a reason
+        // next to the setting.
+        let reason = || std::fs::read_to_string(d.file.as_ref().unwrap()).unwrap().lines().filter(|l| l.starts_with("allow_weak_signature")).all(|l| l.contains('#'));
+        let expected = (d.code == "W003" && reason())
+            // scripts in files/: gcc's toolchain sanity check, tzdata's zic loop,
+            // lua's shared library, the catalogs of DocBook
+            || (d.code == "W020" && ["gcc", "tzdata", "lua", "docbook-xml", "docbook-xsl"].iter().any(|r| in_recipe(r)))
             // CPython is signed with Sigstore only, which Nova does not verify yet
             || (d.code == "W002" && in_recipe("python"))
-            // stage 3 gettext installs only three programs; elfutils only libelf/
-            || (d.code == "W021" && (in_recipe("gettext") || in_recipe("elfutils")));
+            // stage 3 gettext installs only three programs; elfutils only libelf/;
+            // openssh must not create host keys in the package; device-mapper is
+            // only a part of LVM2
+            || (d.code == "W021" && ["gettext", "elfutils", "openssh", "device-mapper"].iter().any(|r| in_recipe(r)));
         assert!(expected, "{d}");
     }
 }

@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Packages{% endblock %}
+{% block content %}
+<h1>Packages <span class="count">{{ rows.len() }}</span></h1>
+<form method="post" action="/check" class="actions"><input type="hidden" name="csrf" value="{{ page.csrf }}"><button>Check all now</button></form>
+<div class="scroll"><table>
+<thead><tr><th>Package</th><th>Version</th><th>Upstream</th><th>Source</th><th>Last check</th><th>CVEs</th></tr></thead><tbody>
+{% for r in rows %}<tr>
+  <td><a href="/packages/{{ r.name }}">{{ r.name }}</a></td><td class="ver">{{ r.version }}</td>
+  <td class="ver">{% if let Some(n) = r.newest %}{% if r.outdated %}<strong>{{ n }}</strong>{% else %}{{ n }}{% endif %}{% else %}–{% endif %}</td>
+  <td>{{ r.provider }}</td>
+  <td class="num">{% if r.error.is_empty() %}{{ r.checked }}{% else %}<span class="err" title="{{ r.error }}">failed, {{ r.checked }}</span>{% endif %}</td>
+  <td class="num">{{ r.cves }}</td>
+</tr>{% endfor %}
+</tbody></table></div>
+{% endblock %}

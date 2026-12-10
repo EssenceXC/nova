@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{% block refresh %}{% endblock %}
+<title>{% block title %}{% endblock %} · Favor updater</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/">Favor updater</a>
+  <nav>
+    <a href="/proposals"{% if page.nav == "proposals" %} aria-current="page"{% endif %}>Proposals</a>
+    <a href="/packages"{% if page.nav == "packages" %} aria-current="page"{% endif %}>Packages</a>
+    <a href="/cves"{% if page.nav == "cves" %} aria-current="page"{% endif %}>CVEs</a>
+    <a href="/audit"{% if page.nav == "audit" %} aria-current="page"{% endif %}>Audit log</a>
+    <a href="/settings"{% if page.nav == "settings" %} aria-current="page"{% endif %}>Settings</a>
+  </nav>
+  <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ page.csrf }}"><button class="plain">Log out {{ page.user }}</button></form>
+</header>
+<main>
+{% if let Some(n) = page.notice %}<p class="notice" role="status">{{ n }}</p>{% endif %}
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

@@ -28,21 +28,19 @@ pub fn kver(recipe: &Recipe) -> String {
 
 /// The fragment directories of `root`, in merge order: `config.d/`, and for
 /// `*-lts` kernels also `config-lts.d/`.
-fn fragment_dirs(root: &Path, recipe: &Recipe) -> Vec<PathBuf> {
+fn fragment_dirs(root: &Path, package: &str) -> Vec<PathBuf> {
     let base = root.join("etc/nova/kernel");
     let mut dirs = vec![base.join("config.d")];
-    if recipe.package.name.ends_with("-lts") {
+    if package.ends_with("-lts") {
         dirs.push(base.join("config-lts.d"));
     }
     dirs
 }
 
-/// Copy the `*.config` fragments of the target root into
-/// `<builddir>/.nova-config.d/` (lexical order per directory, kept by a
-/// numeric prefix) and return their file names in merge order.
-pub fn stage_fragments(root: &Path, recipe: &Recipe, builddir: &Path) -> Result<Vec<String>> {
+/// The `*.config` fragments for `package`, in merge order.
+fn fragments(root: &Path, package: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    for dir in fragment_dirs(root, recipe) {
+    for dir in fragment_dirs(root, package) {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         let mut names: Vec<PathBuf> = rd
             .flatten()
@@ -52,6 +50,40 @@ pub fn stage_fragments(root: &Path, recipe: &Recipe, builddir: &Path) -> Result<
         names.sort();
         found.extend(names);
     }
+    found
+}
+
+/// An option set by the fragments (`nova kernel config`).
+#[derive(Debug, PartialEq)]
+pub struct FragmentOption {
+    pub name: String,
+    /// `n` for "is not set".
+    pub value: String,
+    /// The fragment that decides.
+    pub file: PathBuf,
+    /// Value in the kernel that is compared, if it is readable.
+    pub built: Option<String>,
+}
+
+/// What the fragments set for `package`; the last one wins. `built_config` is
+/// the `/boot/config-<kver>` to compare with.
+pub fn effective_fragments(root: &Path, package: &str, built_config: Option<&Path>) -> Result<Vec<FragmentOption>> {
+    let built = built_config.and_then(|p| fs::read_to_string(p).ok()).map(|t| parse_config(&t));
+    let mut out: BTreeMap<String, FragmentOption> = BTreeMap::new();
+    for file in fragments(root, package) {
+        for (name, value) in parse_config(&fs::read_to_string(&file)?) {
+            let built = built.as_ref().map(|b| b.get(&name).cloned().unwrap_or_else(|| "n".into()));
+            out.insert(name.clone(), FragmentOption { name, value, file: file.clone(), built });
+        }
+    }
+    Ok(out.into_values().collect())
+}
+
+/// Copy the `*.config` fragments of the target root into
+/// `<builddir>/.nova-config.d/` (lexical order per directory, kept by a
+/// numeric prefix) and return their file names in merge order.
+pub fn stage_fragments(root: &Path, recipe: &Recipe, builddir: &Path) -> Result<Vec<String>> {
+    let found = fragments(root, &recipe.package.name);
     if found.is_empty() {
         return Ok(Vec::new());
     }
@@ -315,6 +347,14 @@ mod tests {
         let lts = t.join("linux-lts");
         fs::create_dir_all(&lts).unwrap();
         assert_eq!(stage_fragments(&root, &recipe("6.12.31", "linux-lts"), &lts).unwrap().len(), 3);
+
+        fs::write(root.join("etc/nova/kernel/config.d/60-more.config"), "CONFIG_BAZ=y\n").unwrap();
+        fs::write(t.join("built"), "CONFIG_FOO=y\nCONFIG_BAR=m\n").unwrap();
+        let e = effective_fragments(&root, "linux", Some(&t.join("built"))).unwrap();
+        let short: Vec<_> = e.iter().map(|o| (o.name.as_str(), o.value.as_str(), o.built.as_deref().unwrap())).collect();
+        assert_eq!(short, [("CONFIG_BAR", "n", "m"), ("CONFIG_BAZ", "y", "n"), ("CONFIG_FOO", "y", "y")]);
+        assert!(e[1].file.ends_with("60-more.config"), "the last fragment wins");
+        assert_eq!(effective_fragments(&root, "linux-lts", None).unwrap().len(), 4);
 
         fs::write(tree.join(".config"), "CONFIG_FOO=y\nCONFIG_BAR=y\n# CONFIG_BAZ is not set\n").unwrap();
         let d = dropped_options(&tree).unwrap();

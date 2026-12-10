@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}{{ r.name }}{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/packages">Packages</a></p>
+<h1>{{ r.name }} <span class="ver">{{ r.version }}</span></h1>
+<p>{{ description }}</p>
+<dl class="facts">
+  <dt>Recipe</dt><dd><code>{{ path }}</code></dd>
+  <dt>Upstream</dt><dd>{{ r.provider }}{% if let Some(n) = r.newest %}, newest {{ n }}{% endif %}</dd>
+  <dt>Last check</dt><dd>{{ r.checked }}{% if !r.error.is_empty() %} <span class="err">{{ r.error }}</span>{% endif %}</dd>
+</dl>
+{% if r.checkable %}<form method="post" action="/check" class="actions"><input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="package" value="{{ r.name }}"><button>Check now</button></form>{% endif %}
+{% if !update.is_empty() %}<h2>Update settings</h2><pre>{{ update }}</pre>{% endif %}
+<h2>Vulnerabilities of {{ r.version }}</h2>
+{% if let Some(list) = cves %}{% if list.is_empty() %}<p class="empty">None known.</p>{% else %}<ul class="cves">{% for c in list %}<li><strong>{{ c.id }}</strong> <span class="badge {{ c.severity }}">{{ c.severity }}{% if let Some(s) = c.cvss %} {{ s }}{% endif %}</span> {{ c.summary }}</li>{% endfor %}</ul>{% endif %}
+{% else %}<p class="empty">Not checked yet, or the recipe has no CPE name or OSV package.</p>{% endif %}
+<h2>Proposals</h2>
+{% if rows.is_empty() %}<p class="empty">None so far.</p>{% else %}{% include "table.html" %}{% endif %}
+{% endblock %}

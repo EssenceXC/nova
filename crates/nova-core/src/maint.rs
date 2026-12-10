@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use nova_recipe::Dependency;
 
 use crate::config::Config;
@@ -131,6 +131,74 @@ pub fn soname_breakage(old: &Manifest, new: &Manifest, installed: &[Installed], 
     out
 }
 
+/// Caches below /usr that triggers and programs write; not in any package.
+const GENERATED: &[&str] = &[
+    "**/__pycache__/**",
+    "usr/lib/locale/locale-archive",
+    "usr/lib/modules/*/modules.*",
+    "usr/lib/udev/hwdb.bin",
+    "usr/lib*/gio/modules/giomodule.cache",
+    "usr/lib*/gdk-pixbuf-2.0/*/loaders.cache",
+    "usr/share/applications/mimeinfo.cache",
+    "usr/share/applications/intent.cache",
+    "usr/share/fonts/**/fonts.dir",
+    "usr/share/fonts/**/fonts.scale",
+    "usr/share/glib-2.0/schemas/gschemas.compiled",
+    "usr/share/icons/*/icon-theme.cache",
+    "usr/share/info/dir",
+    "usr/share/mime/**",
+];
+
+/// Files below `dirs` (relative to `root`) that no package owns and no
+/// trigger generates. A directory without any owned or generated content is
+/// reported once, with a trailing slash. Links are not followed.
+pub fn unowned(root: &Path, installed: &[Installed], dirs: &[String]) -> Result<Vec<String>> {
+    struct Ctx<'a> {
+        root: &'a Path,
+        owned: HashSet<&'a str>,
+        generated: Vec<glob::Pattern>,
+    }
+    /// Findings below `rel`; `true` if nothing below it is known.
+    fn walk(c: &Ctx<'_>, rel: &str, out: &mut Vec<String>) -> Result<bool> {
+        let dir = c.root.join(rel);
+        let mut entries: Vec<(String, bool)> = Vec::new();
+        for e in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+            let e = e?;
+            entries.push((format!("{rel}/{}", e.file_name().to_string_lossy()), e.file_type()?.is_dir()));
+        }
+        entries.sort();
+        let mut foreign = true;
+        for (p, is_dir) in entries {
+            let known = c.owned.contains(p.as_str()) || c.generated.iter().any(|g| g.matches(&p));
+            if is_dir {
+                let mut below = Vec::new();
+                if walk(c, &p, &mut below)? && !known {
+                    out.push(p + "/");
+                    continue;
+                }
+                out.extend(below);
+                foreign = false;
+            } else if known {
+                foreign = false;
+            } else {
+                out.push(p);
+            }
+        }
+        Ok(foreign)
+    }
+    let c = Ctx {
+        root,
+        owned: installed.iter().flat_map(|i| i.files.iter().map(|f| f.path.as_str())).collect(),
+        generated: GENERATED.iter().map(|g| glob::Pattern::new(g).expect("valid pattern")).collect(),
+    };
+    let mut out = Vec::new();
+    for d in dirs {
+        let rel = crate::util::normalize_rel(d).with_context(|| format!("invalid path {d}"))?;
+        walk(&c, &rel, &mut out)?;
+    }
+    Ok(out)
+}
+
 /// `.novanew` / `.novasave` files below `<root>/etc`.
 pub fn pending_configs(root: &Path) -> Vec<PathBuf> {
     fn walk(d: &Path, out: &mut Vec<PathBuf>) {
@@ -212,6 +280,14 @@ pub fn doctor(cfg: &Config) -> Vec<Finding> {
         } else {
             push(true, "repository", format!("{}: heartbeat fresh", r.name));
         }
+    }
+
+    // Without a reboot after a panic GRUB never gets to start the old kernel.
+    if installed.iter().any(|i| crate::bootstate::kver_of(&i.files).is_some()) {
+        let file = crate::bootstate::CMDLINE_FILE;
+        let cmdline = fs::read_to_string(cfg.paths.root.join(file)).unwrap_or_default();
+        let ok = crate::bootstate::reboots_on_panic(&cmdline);
+        push(ok, "kernel fallback", if ok { "the kernel reboots after a panic".into() } else { format!("no `panic=10` in /{file}: after a panic the machine hangs instead of starting the old kernel; add it and run `nova kernel regenerate`") });
     }
 
     let pend = pending_configs(&cfg.paths.root);

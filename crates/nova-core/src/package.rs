@@ -157,8 +157,18 @@ fn apply_install(input: &PackageInput<'_>) -> Result<()> {
     }
     for lic in &i.licenses {
         let src = source_path(v, lic)?;
-        let name = src.file_name().context("license without file name")?;
-        copy_into(&src, &d.join("usr/share/licenses").join(&r.package.name).join(name), Some(0o644))?;
+        let found: Vec<PathBuf> = if lic.contains('*') {
+            glob::glob(&src.to_string_lossy())?.flatten().filter(|p| p.is_file()).collect()
+        } else {
+            vec![src]
+        };
+        if found.is_empty() {
+            bail!("no license file matches {lic}");
+        }
+        for src in found {
+            let name = src.file_name().context("license without file name")?;
+            copy_into(&src, &d.join("usr/share/licenses").join(&r.package.name).join(name), Some(0o644))?;
+        }
     }
     for pat in &i.remove {
         let pat = v.substitute(pat)?;
@@ -484,7 +494,8 @@ fn file_entries(input: &PackageInput<'_>, all: &[PathBuf]) -> Result<Vec<FileEnt
         out.push(FileEntry { ty, path: r, mode, owner, group, size, data });
     }
     for path in perms.keys() {
-        if !out.iter().any(|e| &e.path == path) {
+        // The entries are written for the 64-bit package.
+        if input.variant == Variant::Native && !out.iter().any(|e| &e.path == path) {
             bail!("E041: permissions entry for /{path}, which the package does not contain");
         }
     }
@@ -545,6 +556,10 @@ fn write_archive(path: &Path, manifest: &str, files: &str, hooks: Option<&str>, 
     }
     enc.finish()?.sync_all()?;
     fs::rename(&tmp, path)?;
+    // Recovery after a power loss needs the cached package.
+    if let Some(d) = path.parent() {
+        crate::util::fsync_dir(d)?;
+    }
     Ok(())
 }
 
@@ -611,7 +626,14 @@ pub fn create(input: &PackageInput<'_>, log: &mut dyn Write) -> Result<PathBuf> 
             sources: input.source_hashes.clone(),
             source_date_epoch: input.source_date_epoch,
         },
-        services: Services { names: if input.variant == Variant::Native { r.service.iter().map(|s| s.name.clone()).collect() } else { vec![] } },
+        services: if input.variant == Variant::Native {
+            Services {
+                names: r.service.iter().map(|s| s.name.clone()).collect(),
+                runlevels: r.service.iter().map(|s| (s.name.clone(), s.runlevel.clone().unwrap_or_else(|| "default".into()))).collect(),
+            }
+        } else {
+            Services::default()
+        },
         users: r.user.clone(),
         groups: r.group.clone(),
     };

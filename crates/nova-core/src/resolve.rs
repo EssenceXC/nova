@@ -192,7 +192,11 @@ struct Walk<'a> {
 
 impl<'a> Planner<'a> {
     fn installed_named(&self, name: &str) -> Option<&'a Installed> {
-        self.installed.iter().find(|i| i.name() == name)
+        // installonly packages: the newest of the installed versions
+        self.installed
+            .iter()
+            .filter(|i| i.name() == name)
+            .max_by(|a, b| compare_full(&a.manifest.full_version(), &b.manifest.full_version()))
     }
 
     /// Satisfied by something installed (name or provides) or assumed.
@@ -371,10 +375,12 @@ impl<'a> Planner<'a> {
     }
 
     /// Installed packages that have a newer recipe (pinned ones excluded).
+    /// Of an installonly package only the newest version counts.
     pub fn upgradable(&self) -> Vec<String> {
         self.installed
             .iter()
-            .filter(|i| !i.state.pinned && !i.manifest.package.installonly)
+            .filter(|i| !i.state.pinned)
+            .filter(|i| !i.manifest.package.installonly || self.installed_named(i.name()).is_some_and(|n| n.key == i.key))
             .filter(|i| {
                 self.recipes.lookup(i.name()).is_some_and(|f| compare_full(&f.full_version(), &i.manifest.full_version()).is_gt())
             })

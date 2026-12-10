@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}CVEs{% endblock %}
+{% block content %}
+<h1>Vulnerabilities in the current versions</h1>
+{% if groups.is_empty() %}<p class="empty">None known.</p>{% endif %}
+{% for g in groups %}
+<section><h2><a href="/packages/{{ g.package }}">{{ g.package }}</a> <span class="ver">{{ g.version }}</span></h2>
+{% if let Some(p) = g.proposal %}<p class="hint">{% if g.fixes > 0 %}<a href="/proposals/{{ p }}">The open proposal</a> fixes {{ g.fixes }} of them.{% else %}<a href="/proposals/{{ p }}">The open proposal</a> does not fix them, as far as is known.{% endif %}</p>{% endif %}
+<ul class="cves">{% for c in g.cves %}<li><strong>{{ c.id }}</strong> <span class="badge {{ c.severity }}">{{ c.severity }}{% if let Some(s) = c.cvss %} {{ s }}{% endif %}</span> {{ c.summary }}</li>{% endfor %}</ul></section>
+{% endfor %}
+{% if !unknown.is_empty() %}<h2>Unknown</h2><p class="hint">No CPE name or OSV package in the recipe, or not checked yet:</p><p>{% for u in unknown %}<a href="/packages/{{ u }}">{{ u }}</a> {% endfor %}</p>{% endif %}
+{% endblock %}
