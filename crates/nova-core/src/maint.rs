@@ -75,6 +75,10 @@ pub fn check_libs(root: &Path, installed: &[Installed]) -> Result<Vec<MissingLib
     ld_so_conf_dirs(root, &root.join("etc/ld.so.conf"), &mut extra, 0);
     let mut out = Vec::new();
     for i in installed {
+        // Programs below /opt load their own libraries themselves, without a
+        // path in the ELF files (Firefox).
+        let bundled: HashSet<&str> =
+            i.files.iter().filter_map(|f| f.path.strip_prefix("opt/")?.rsplit_once('/').map(|(_, name)| name)).collect();
         for f in i.files.iter().filter(|f| f.is_regular()) {
             let p = join_under(root, &f.path)?;
             let Ok(bytes) = fs::read(&p) else { continue };
@@ -102,7 +106,7 @@ pub fn check_libs(root: &Path, installed: &[Installed]) -> Result<Vec<MissingLib
                 let found = if lib.contains('/') {
                     join_under(root, lib).is_ok_and(|p| p.exists())
                 } else {
-                    dirs.iter().any(|d| root.join(d).join(lib).exists())
+                    dirs.iter().any(|d| root.join(d).join(lib).exists()) || (f.path.starts_with("opt/") && bundled.contains(lib))
                 };
                 if !found {
                     out.push(MissingLib { package: i.name().to_owned(), file: f.path.clone(), needed: (*lib).to_owned() });
