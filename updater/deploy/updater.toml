@@ -9,6 +9,10 @@ behind_proxy = true               # Caddy sets X-Forwarded-For
 bare_path    = "/data/recipes.git"
 signing_key  = "/run/secrets/signing_key"
 heartbeat_at = "03:00"            # UTC
+# Servers that get main after every change (docs/updater.md §10):
+# publish             = ["ssh://favor-git@10.50.0.1/srv/favor/recipes.git"]
+# publish_ssh_key     = "/run/secrets/publish_key"
+# publish_known_hosts = "/run/secrets/known_hosts"
 
 [check]
 default_interval = "6h"

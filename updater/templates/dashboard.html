@@ -7,6 +7,13 @@
   <div{% if t.bad %} class="bad"{% endif %}><dt>{{ t.label }}</dt><dd>{% if let Some(h) = t.href %}<a href="{{ h }}">{{ t.value }}</a>{% else %}{{ t.value }}{% endif %}</dd></div>
   {% endfor %}
 </dl>
+{% if !unpublished.is_empty() %}
+<h2>Not published</h2>
+<p>These servers do not have the newest commit yet. It is sent again every few seconds.</p>
+<table><thead><tr><th>Server</th><th>Error</th></tr></thead><tbody>
+{% for (url, e) in unpublished %}<tr><td>{{ url }}</td><td class="wrap">{{ e }}</td></tr>{% endfor %}
+</tbody></table>
+{% endif %}
 <h2>Ready for a decision</h2>
 {% if rows.is_empty() %}<p class="empty">Nothing to decide. New versions appear here once they are verified{% if builds %} and built{% endif %}.</p>
 {% else %}{% include "table.html" %}{% endif %}

@@ -336,6 +336,8 @@ struct Dashboard {
     tiles: Vec<Tile>,
     rows: Vec<Row>,
     errors: Vec<CheckError>,
+    /// Servers that do not have `main` yet, and why.
+    unpublished: Vec<(String, String)>,
     builds: bool,
 }
 
@@ -349,7 +351,7 @@ async fn dashboard(State(app): S, Extension(s): Extension<Session>) -> Reply {
     }
     let beat: Option<i64> = app.db.meta("heartbeat")?.and_then(|v| v.parse().ok());
     let tile = |label, value: String, href, bad| Tile { label, value, href, bad };
-    let tiles = vec![
+    let mut tiles = vec![
         tile("Ready", n(&["pending"]).to_string(), Some("/proposals?state=pending"), false),
         tile("Need work", n(&["needs_manual"]).to_string(), Some("/proposals?state=needs_manual"), n(&["needs_manual"]) > 0),
         tile("In progress", n(&["detected", "verifying", "building"]).to_string(), Some("/proposals?state=open"), false),
@@ -358,9 +360,19 @@ async fn dashboard(State(app): S, Extension(s): Extension<Session>) -> Reply {
         tile("Last check", recipes.iter().filter_map(|r| r.last_check).max().map_or("never".into(), time), Some("/packages"), false),
         tile("Last heartbeat", beat.map_or("never".into(), time), Some("/audit?action=heartbeat"), beat.is_none_or(|b| b < now() - 2 * 86400)),
     ];
+    let mut unpublished = Vec::new();
+    for url in &app.cfg.repo.publish {
+        if let Some(e) = app.db.meta(&format!("publish error {url}"))?.filter(|e| !e.is_empty()) {
+            unpublished.push((url.clone(), e));
+        }
+    }
+    if !app.cfg.repo.publish.is_empty() {
+        let all = app.cfg.repo.publish.len();
+        tiles.push(tile("Published", format!("{} of {all}", all - unpublished.len()), None, !unpublished.is_empty()));
+    }
     let errors = recipes.into_iter().filter_map(|r| Some(CheckError { name: r.name, error: r.last_error?, at: r.last_check.map_or_else(String::new, time) })).collect();
     let rows = rows(&app, &app.db.proposals("pending", None)?)?.into_iter().map(|r| Row { bulk: false, ..r }).collect();
-    html(&Dashboard { page: s.page(""), tiles, rows, errors, builds: app.cfg.build.enabled })
+    html(&Dashboard { page: s.page(""), tiles, rows, errors, unpublished, builds: app.cfg.build.enabled })
 }
 
 #[derive(Template)]

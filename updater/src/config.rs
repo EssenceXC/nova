@@ -45,6 +45,13 @@ pub struct Repo {
     /// UTC, `HH:MM`.
     #[serde(default = "heartbeat_at")]
     pub heartbeat_at: String,
+    /// Where `main` goes after every change: the servers that serve it
+    /// (`ssh://user@host/path.git`).
+    #[serde(default)]
+    pub publish: Vec<String>,
+    /// SSH key and `known_hosts` for `publish`.
+    pub publish_ssh_key: Option<PathBuf>,
+    pub publish_known_hosts: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -134,6 +141,12 @@ impl Config {
         }
         time_of_day(&c.repo.heartbeat_at)?;
         ensure!(c.check.concurrency > 0, "check.concurrency must be at least 1");
+        for u in &c.repo.publish {
+            ensure!(!u.starts_with('-') && !u.contains("::"), "repo.publish: `{u}` is no repository URL");
+        }
+        for p in [&c.repo.publish_ssh_key, &c.repo.publish_known_hosts].into_iter().flatten() {
+            ensure!(!p.to_string_lossy().contains(['\'', '"', '\\', ' ']), "{}: no quotes, backslashes or spaces in this path", p.display());
+        }
         Ok(c)
     }
     pub fn db(&self) -> PathBuf {

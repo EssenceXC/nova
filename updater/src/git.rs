@@ -119,6 +119,20 @@ impl Git {
         Ok(commit)
     }
 
+    /// Send `main` to `url`, only forward.
+    pub fn push(&self, url: &str, repo: &config::Repo) -> Result<()> {
+        let mut c = self.git(&["push", "--quiet", "--porcelain", "--end-of-options", url, &format!("{MAIN}:{MAIN}")]);
+        let mut ssh = "ssh -o BatchMode=yes -o ConnectTimeout=20".to_owned();
+        if let Some(k) = &repo.publish_ssh_key {
+            ssh += &format!(" -o IdentitiesOnly=yes -i '{}'", k.display());
+        }
+        if let Some(k) = &repo.publish_known_hosts {
+            ssh += &format!(" -o StrictHostKeyChecking=yes -o UserKnownHostsFile='{}'", k.display());
+        }
+        c.env("GIT_SSH_COMMAND", ssh);
+        run(c, b"").map(|_| ())
+    }
+
     /// Is `commit` signed by the updater?
     pub fn verify(&self, commit: &str) -> Result<String> {
         let own = tempfile(&self.dir, "pub");

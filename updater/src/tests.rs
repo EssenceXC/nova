@@ -66,7 +66,7 @@ impl Setup {
         std::fs::write(seed.join("repo.toml"), "format_version = 1\nname = \"t\"\n").unwrap();
         std::fs::write(seed.join("core/x/recipe.toml"), recipe(port, "1.0")).unwrap();
         let cfg: Config = toml::from_str(&format!(
-            "data_dir = \"{0}/data\"\n[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{ORIGIN}\"\n[repo]\nbare_path = \"{0}/r.git\"\nsigning_key = \"{1}\"\n",
+            "data_dir = \"{0}/data\"\n[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{ORIGIN}\"\n[repo]\nbare_path = \"{0}/r.git\"\nsigning_key = \"{1}\"\npublish = [\"{0}/mirror.git\"]\n",
             d.display(),
             key(d, "updater").display()
         ))
@@ -344,4 +344,35 @@ async fn cloning_over_http() {
     // nobody can push
     let (ok, _) = git(&["-C", to.to_str().unwrap(), "push", "origin", "HEAD:refs/heads/evil"]);
     assert!(!ok && t.git(&["branch", "--list", "evil"]).is_empty());
+}
+
+#[test]
+fn publishing() {
+    let t = Setup::new();
+    let mirror = t.dir.path().join("mirror.git");
+    let at = |what: &str| {
+        let o = Command::new("git").arg("--git-dir").arg(&mirror).args(["rev-parse", "--verify", "-q", what]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_owned()
+    };
+    // not there yet: an error, shown, and tried again
+    pipeline::publish(&t.app).unwrap();
+    assert!(!t.app.db.meta(&format!("publish error {}", mirror.display())).unwrap().unwrap().is_empty());
+    assert!(Command::new("git").args(["init", "-q", "--bare"]).arg(&mirror).status().unwrap().success());
+    pipeline::publish(&t.app).unwrap();
+    assert_eq!(at("main"), t.app.git.head().unwrap());
+    assert_eq!(t.app.db.meta(&format!("publish error {}", mirror.display())).unwrap().as_deref(), Some(""));
+    pipeline::heartbeat(&t.app).unwrap();
+    pipeline::publish(&t.app).unwrap();
+    assert_eq!(at("main"), t.app.git.head().unwrap(), "every new commit");
+    // a server whose main went elsewhere is never overwritten
+    let old = at("main^");
+    assert!(Command::new("git").arg("--git-dir").arg(&mirror).args(["update-ref", "refs/heads/main", &old]).status().unwrap().success());
+    let tree = at("main^{tree}");
+    let o = Command::new("git").arg("--git-dir").arg(&mirror).args(["-c", "user.name=x", "-c", "user.email=x@x", "commit-tree", &tree, "-p", &old, "-m", "other"]).output().unwrap();
+    let other = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+    assert!(Command::new("git").arg("--git-dir").arg(&mirror).args(["update-ref", "refs/heads/main", &other]).status().unwrap().success());
+    pipeline::heartbeat(&t.app).unwrap();
+    pipeline::publish(&t.app).unwrap();
+    assert_eq!(at("main"), other);
+    assert!(!t.app.db.meta(&format!("publish error {}", mirror.display())).unwrap().unwrap().is_empty());
 }

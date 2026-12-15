@@ -261,7 +261,7 @@ fn shipped_recipes_only_have_the_known_warnings() {
             // lua's shared library, the catalogs of DocBook
             || (d.code == "W020" && ["gcc", "tzdata", "lua", "docbook-xml", "docbook-xsl"].iter().any(|r| in_recipe(r)))
             // CPython is signed with Sigstore only, which Nova does not verify yet
-            || (d.code == "W002" && in_recipe("python"))
+            || (d.code == "W002" && ["python", "python3.14"].iter().any(|r| in_recipe(r)))
             // stage 3 gettext installs only three programs; elfutils only libelf/;
             // openssh must not create host keys in the package; device-mapper is
             // only a part of LVM2

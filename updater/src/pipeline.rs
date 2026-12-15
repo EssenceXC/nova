@@ -193,6 +193,33 @@ pub fn heartbeat(app: &App) -> Result<()> {
     app.reload()
 }
 
+/// Send `main` to the servers that serve it, if it moved since. A failure is
+/// tried again, and shown on the dashboard.
+pub fn publish(app: &App) -> Result<()> {
+    let head = app.git.head()?;
+    for url in &app.cfg.repo.publish {
+        let done = format!("published {url}");
+        if app.db.meta(&done)?.as_deref() == Some(head.as_str()) {
+            continue;
+        }
+        let failed = format!("publish error {url}");
+        match app.git.push(url, &app.cfg.repo) {
+            Ok(()) => {
+                app.db.set_meta(&done, &head)?;
+                app.db.set_meta(&failed, "")?;
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if app.db.meta(&failed)?.as_deref() != Some(e.as_str()) {
+                    eprintln!("error: publishing to {url}: {e}");
+                }
+                app.db.set_meta(&failed, &e)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Due at the configured time of day, or if the last one is over a day old.
 fn heartbeat_due(last: Option<i64>, at: i64, now: i64) -> bool {
     let today = now - now.rem_euclid(86400) + at * 60;
@@ -251,6 +278,7 @@ pub fn start(app: &Arc<App>) -> Result<Vec<JoinHandle<()>>> {
             test_build(app, &p)?;
             Ok(true)
         }),
+        worker(app, "publishing", 15, |app| publish(app).map(|()| false)),
         worker(app, "daily work", 60, |app| {
             let last = app.db.meta("heartbeat")?.and_then(|s| s.parse().ok());
             if heartbeat_due(last, time_of_day(&app.cfg.repo.heartbeat_at)?, now()) {
