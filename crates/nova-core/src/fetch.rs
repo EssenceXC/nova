@@ -253,6 +253,27 @@ fn with_proofs<T>(source: &Path, download: impl Fn(&str) -> Result<Vec<u8>>, mut
     Ok(v)
 }
 
+/// The hash of `entry` in a checksum list: `sha256sum` lines (`HASH  name`,
+/// `HASH *name`) or Debian's `.dsc`/`Release` lines (` HASH SIZE name`).
+/// Hashes of another length (the SHA-1 list of a `.dsc`) are skipped.
+fn checksum_entry(text: &str, entry: &str, hash_len: usize) -> Option<String> {
+    text.lines().find_map(|l| {
+        let l = l.trim_start();
+        let (hash, rest) = l.split_once(char::is_whitespace)?;
+        if hash.len() != hash_len || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut name = rest.trim_start();
+        if let Some((size, n)) = name.split_once(char::is_whitespace) {
+            if !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit()) && !n.trim().is_empty() && !n.trim().contains(char::is_whitespace) {
+                name = n.trim_start();
+            }
+        }
+        let name = name.trim_end().trim_start_matches('*');
+        (name == entry || name.trim_start_matches("./") == entry).then(|| hash.to_lowercase())
+    })
+}
+
 /// Download a signed checksum file and check `file` against its entry.
 fn verify_checksums_signed(
     cs: &ChecksumsSigned,
@@ -281,15 +302,11 @@ fn verify_checksums_signed(
         None => filename.to_owned(),
     };
     let text = String::from_utf8_lossy(&content);
-    let expected = text
-        .lines()
-        .filter_map(|l| {
-            let (hash, name) = l.split_once(char::is_whitespace)?;
-            let name = name.trim_start().trim_start_matches('*');
-            (name == entry || name.trim_start_matches("./") == entry).then(|| hash.to_lowercase())
-        })
-        .next()
-        .ok_or_else(|| fail!(Verify, "`{entry}` not listed in signed checksum file"))?;
+    let hash_len = match cs.format {
+        ChecksumFormat::Sha256sum => 64,
+        ChecksumFormat::Sha512sum => 128,
+    };
+    let expected = checksum_entry(&text, &entry, hash_len).ok_or_else(|| fail!(Verify, "`{entry}` not listed in signed checksum file"))?;
     let actual = match cs.format {
         ChecksumFormat::Sha256sum => sha256_file(file)?,
         ChecksumFormat::Sha512sum => {
@@ -340,6 +357,19 @@ fn fetch_git(url: &str, commit: &str, sources: &Path, dest: String, log: &mut dy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksum_lists_in_sha256sum_and_debian_form() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let sums = format!("{a}  foo-1.tar.gz\n{b} *./bar-1.tar.gz\n");
+        assert_eq!(checksum_entry(&sums, "foo-1.tar.gz", 64), Some(a.clone()));
+        assert_eq!(checksum_entry(&sums, "bar-1.tar.gz", 64), Some(b.clone()));
+        assert_eq!(checksum_entry(&sums, "baz.tar.gz", 64), None);
+        let dsc = format!("Checksums-Sha1: \n {} 20409598 steam_1.tar.gz\nChecksums-Sha256: \n {a} 20409598 steam_1.tar.gz\nFiles: \n {} 20409598 steam_1.tar.gz\n", "c".repeat(40), "d".repeat(32));
+        assert_eq!(checksum_entry(&dsc, "steam_1.tar.gz", 64), Some(a));
+        assert_eq!(checksum_entry(&dsc, "steam_1.tar.gz", 128), None);
+    }
 
     /// A server that answers `status` twice and then delivers; returns the
     /// number of requests and whether the download succeeded.
