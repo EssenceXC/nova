@@ -79,6 +79,10 @@ pub fn check_libs(root: &Path, installed: &[Installed]) -> Result<Vec<MissingLib
         // path in the ELF files (Firefox).
         let bundled: HashSet<&str> =
             i.files.iter().filter_map(|f| f.path.strip_prefix("opt/")?.rsplit_once('/').map(|(_, name)| name)).collect();
+        // Plugins of a program may need a private library of the same package
+        // that the program itself has loaded already (Discover's backends).
+        let mut loaded_by_programs: HashSet<String> = HashSet::new();
+        let mut unresolved: Vec<(MissingLib, bool)> = Vec::new();
         for f in i.files.iter().filter(|f| f.is_regular()) {
             let p = join_under(root, &f.path)?;
             let Ok(bytes) = fs::read(&p) else { continue };
@@ -102,17 +106,21 @@ pub fn check_libs(root: &Path, installed: &[Installed]) -> Result<Vec<MissingLib
                 dirs.extend(["usr/lib32", "lib32"].map(String::from));
             }
             dirs.extend(extra.iter().cloned());
+            let program = elf.interpreter.is_some();
             for lib in &elf.libraries {
                 let found = if lib.contains('/') {
                     join_under(root, lib).is_ok_and(|p| p.exists())
                 } else {
                     dirs.iter().any(|d| root.join(d).join(lib).exists()) || (f.path.starts_with("opt/") && bundled.contains(lib))
                 };
-                if !found {
-                    out.push(MissingLib { package: i.name().to_owned(), file: f.path.clone(), needed: (*lib).to_owned() });
+                if found && program {
+                    loaded_by_programs.insert((*lib).to_owned());
+                } else if !found {
+                    unresolved.push((MissingLib { package: i.name().to_owned(), file: f.path.clone(), needed: (*lib).to_owned() }, !program));
                 }
             }
         }
+        out.extend(unresolved.into_iter().filter(|(m, plugin)| !(*plugin && loaded_by_programs.contains(&m.needed))).map(|(m, _)| m));
     }
     Ok(out)
 }
@@ -327,6 +335,36 @@ mod tests {
                 repo: "t".into(),
             },
         }
+    }
+
+    /// A program with a private library (RUNPATH), a plugin that needs that
+    /// library without a RUNPATH of its own, and one that needs a library no
+    /// program of the package loads.
+    #[test]
+    fn plugins_may_use_the_private_library_of_their_program() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        let cc = |args: &[&str]| assert!(std::process::Command::new("cc").args(args).current_dir(r).status().unwrap().success());
+        std::fs::create_dir_all(r.join("usr/lib/app/plugins")).unwrap();
+        std::fs::create_dir_all(r.join("usr/bin")).unwrap();
+        std::fs::write(r.join("c.c"), "int common(void) { return 1; }\n").unwrap();
+        std::fs::write(r.join("o.c"), "int other(void) { return 2; }\n").unwrap();
+        std::fs::write(r.join("p.c"), "int common(void); int plugin(void) { return common(); }\n").unwrap();
+        std::fs::write(r.join("q.c"), "int other(void); int plugin2(void) { return other(); }\n").unwrap();
+        std::fs::write(r.join("m.c"), "int common(void); int main(void) { return common() - 1; }\n").unwrap();
+        cc(&["-shared", "-fPIC", "-o", "usr/lib/app/libcommon.so", "c.c"]);
+        cc(&["-shared", "-fPIC", "-o", "libother.so", "o.c"]);
+        cc(&["-shared", "-fPIC", "-o", "usr/lib/app/plugins/p.so", "p.c", "-Lusr/lib/app", "-lcommon"]);
+        cc(&["-shared", "-fPIC", "-o", "usr/lib/app/plugins/q.so", "q.c", "-L.", "-lother"]);
+        cc(&["-o", "usr/bin/app", "m.c", "-Lusr/lib/app", "-lcommon", "-Wl,-rpath,/usr/lib/app"]);
+        std::fs::write(r.join("usr/lib/libc.so.6"), "").unwrap();
+        let mut i = pkg("app", Reason::Explicit, &[], &[], &[]);
+        for path in ["usr/bin/app", "usr/lib/app/libcommon.so", "usr/lib/app/plugins/p.so", "usr/lib/app/plugins/q.so"] {
+            i.files.push(crate::manifest::FileEntry { ty: crate::manifest::FileType::File, path: path.into(), mode: 0o755, owner: "0".into(), group: "0".into(), size: 0, data: "x".into() });
+        }
+        let missing = check_libs(r, &[i]).unwrap();
+        let missing: Vec<_> = missing.iter().map(|m| (m.file.as_str(), m.needed.as_str())).collect();
+        assert_eq!(missing, [("usr/lib/app/plugins/q.so", "libother.so")]);
     }
 
     #[test]
