@@ -258,8 +258,9 @@ fn shipped_recipes_only_have_the_known_warnings() {
         let reason = || std::fs::read_to_string(d.file.as_ref().unwrap()).unwrap().lines().filter(|l| l.starts_with("allow_weak_signature")).all(|l| l.contains('#'));
         let expected = (d.code == "W003" && reason())
             // scripts in files/: gcc's toolchain sanity check, tzdata's zic loop,
-            // lua's shared library, the catalogs of DocBook
-            || (d.code == "W020" && ["gcc", "tzdata", "lua", "docbook-xml", "docbook-xsl"].iter().any(|r| in_recipe(r)))
+            // lua's shared library, the catalogs of DocBook, NVIDIA's installer
+            // and module builds
+            || (d.code == "W020" && ["gcc", "tzdata", "lua", "docbook-xml", "docbook-xsl", "nvidia-utils", "nvidia-open"].iter().any(|r| in_recipe(r)))
             // CPython is signed with Sigstore only, which Nova does not verify yet
             || (d.code == "W002" && ["python", "python3.14"].iter().any(|r| in_recipe(r)))
             // stage 3 gettext installs only three programs; elfutils only libelf/;

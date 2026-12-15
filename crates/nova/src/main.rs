@@ -625,13 +625,34 @@ fn soname_breaks(ops: &[Op], installed: &[Installed], exclude: &HashSet<String>)
     Ok(out)
 }
 
+/// Installed packages outside `exclude` whose recipe lists a package that
+/// `ops` installs in `rebuild_on` (out-of-tree kernel modules and a new
+/// kernel): `(user, trigger)`.
+fn rebuild_on_triggers(ops: &[Op], installed: &[Installed], recipes: &Recipes, exclude: &HashSet<String>) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for op in ops {
+        let Op::Install { file, .. } = op else { continue };
+        let new = archive::read_meta(file)?.manifest.package.name;
+        for i in installed.iter().filter(|i| !exclude.contains(i.name())) {
+            if recipes.lookup(i.name()).is_some_and(|f| f.entry.recipe.package.rebuild_on.contains(&new)) {
+                out.push((i.name().to_owned(), new.clone()));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// Build every item and apply in rounds: a package whose build depends on a
 /// package of this plan is built only after that one is installed.
 ///
 /// Before each round is applied, installed packages that need a SONAME the
 /// round drops are rebuilt (same version) against the new libraries, which
 /// are staged into a build overlay — the system is untouched until apply
-/// (docs/package-format.md §8).
+/// (docs/package-format.md §8). The same for installed packages whose
+/// `rebuild_on` names a package of the round: a new kernel gets its modules
+/// in the same round.
 fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags: &BuildFlags, command: &str, overwrite: &[String]) -> Result<()> {
     let cfg = &ctx.cfg;
     let mut stdout = Out;
@@ -653,18 +674,34 @@ fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags
     // Rebuild dependants of dropped SONAMEs into `pending`, or explain why not.
     let mut settle = |pending: &mut Vec<Op>, pending_names: &mut HashSet<String>, plan_names: &mut HashSet<String>| -> Result<()> {
         loop {
-            let breaks = soname_breaks(pending, &all_installed, plan_names)?;
-            if breaks.is_empty() {
+            let mut breaks = soname_breaks(pending, &all_installed, plan_names)?;
+            let triggers = rebuild_on_triggers(pending, &all_installed, recipes, plan_names)?;
+            if breaks.is_empty() && triggers.is_empty() {
                 return Ok(());
             }
-            if flags.break_sonames {
+            if flags.break_sonames && !breaks.is_empty() {
                 for (u, so, p) in &breaks {
                     println!("warning: {p} drops {so}, still needed by {u} (--break-sonames)");
                 }
-                return Ok(());
+                breaks.clear();
+                if triggers.is_empty() {
+                    return Ok(());
+                }
             }
             let mut blocked = Vec::new();
             let mut todo: Vec<(String, String)> = Vec::new();
+            for (u, p) in &triggers {
+                let inst = all_installed.iter().find(|i| i.name() == u).expect("user is installed");
+                match recipes.lookup(u) {
+                    Some(f) if f.full_version() == inst.manifest.full_version() => {
+                        if !todo.iter().any(|(n, _)| n == u) {
+                            todo.push((u.clone(), format!("rebuild_on {p}")));
+                        }
+                    }
+                    Some(f) => blocked.push(format!("{u} must be rebuilt for {p} (recipe has {}, installed {}: upgrade it in the same command)", f.full_version(), inst.manifest.full_version())),
+                    None => blocked.push(format!("{u} must be rebuilt for {p} (no recipe)")),
+                }
+            }
             for (u, so, p) in &breaks {
                 let inst = all_installed.iter().find(|i| i.name() == u).expect("user is installed");
                 match recipes.lookup(u) {
@@ -682,7 +719,7 @@ fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags
             }
             if !blocked.is_empty() {
                 return Err(nova_core::Failure::Resolve(format!(
-                    "SONAME change would break installed packages:\n  {}\nhint: include them in the same command, or pass --break-sonames and rebuild them afterwards",
+                    "this would break installed packages:\n  {}\nhint: include them in the same command, or pass --break-sonames and rebuild them afterwards",
                     blocked.join("\n  ")
                 ))
                 .into());
@@ -713,7 +750,7 @@ fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags
                     overlay: staged.clone(),
                     binary: false,
                 };
-                let file = build::build(cfg, &req, &mut Out).map_err(|e| e.context(format!("SONAME rebuild of {name}")))?;
+                let file = build::build(cfg, &req, &mut Out).map_err(|e| e.context(format!("rebuild of {name} ({why})")))?;
                 // Reason::Dependency keeps the installed reason.
                 pending.push(Op::Install { file, reason: Reason::Dependency, repo: f.source.name.clone() });
                 pending_names.insert(name.clone());
@@ -727,7 +764,7 @@ fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags
             // Build and runtime deps alike: the build sees the installed
             // system, and a library dependency is linked against (readline-32
             // needs ncurses-32 from the same plan on disk).
-            let needs_pending = it.build_deps.iter().chain(&it.runtime_deps).any(|d| {
+            let needs_pending = it.build_deps.iter().chain(&it.runtime_deps).chain(&it.found.entry.recipe.package.rebuild_on).any(|d| {
                 d.parse::<nova_recipe::Dependency>().is_ok_and(|d| pending_names.contains(&d.name))
             });
             if needs_pending {
