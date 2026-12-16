@@ -1039,6 +1039,9 @@ const TRIGGERS: &[Trigger] = &[
     Trigger { globs: &["usr/lib/*.so*", "usr/lib32/*.so*"], argv: &["/usr/bin/ldconfig"], live_only: false, needs: None, per_kernel: false },
     Trigger { globs: &["usr/share/glib-2.0/schemas/*"], argv: &["/usr/bin/glib-compile-schemas", "/usr/share/glib-2.0/schemas"], live_only: false, needs: None, per_kernel: false },
     Trigger { globs: &["usr/share/icons/*/**"], argv: &["/usr/bin/gtk-update-icon-cache", "-q", "-t", "-f", "/usr/share/icons/hicolor"], live_only: false, needs: None, per_kernel: false },
+    // Image loaders (librsvg's SVG loader) and GTK 3 input methods: their caches.
+    Trigger { globs: &["usr/lib/gdk-pixbuf-2.0/*/loaders/*", "usr/bin/gdk-pixbuf-query-loaders"], argv: &["/usr/bin/gdk-pixbuf-query-loaders", "--update-cache"], live_only: false, needs: None, per_kernel: false },
+    Trigger { globs: &["usr/lib/gtk-3.0/*/immodules/*", "usr/bin/gtk-query-immodules-3.0"], argv: &["/usr/bin/gtk-query-immodules-3.0", "--update-cache"], live_only: false, needs: None, per_kernel: false },
     Trigger { globs: &["usr/share/applications/*.desktop"], argv: &["/usr/bin/update-desktop-database", "-q"], live_only: false, needs: None, per_kernel: false },
     Trigger { globs: &["usr/share/mime/packages/*"], argv: &["/usr/bin/update-mime-database", "/usr/share/mime"], live_only: false, needs: None, per_kernel: false },
     Trigger { globs: &["usr/share/fonts/**"], argv: &["/usr/bin/fc-cache", "-s"], live_only: false, needs: None, per_kernel: false },
@@ -1447,6 +1450,8 @@ mod trigger_tests {
         assert_eq!(fired("usr/lib/modules/7.3.8-favor/modules.order"), ["/usr/bin/depmod"]);
         assert_eq!(fired("usr/share/icons/hicolor/48x48/apps/x.png"), ["/usr/bin/gtk-update-icon-cache"]);
         assert_eq!(fired("usr/share/fonts/TTF/a/x.ttf"), ["/usr/bin/fc-cache"]);
+        assert_eq!(fired("usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader_svg.so"), ["/usr/bin/gdk-pixbuf-query-loaders"]);
+        assert_eq!(fired("usr/lib/gtk-3.0/3.0.0/immodules/im-ibus.so"), ["/usr/bin/gtk-query-immodules-3.0"]);
         assert!(fired("usr/bin/ls").is_empty());
     }
 }

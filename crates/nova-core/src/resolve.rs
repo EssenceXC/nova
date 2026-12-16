@@ -188,6 +188,9 @@ struct Walk<'a> {
     stack: Vec<String>,
     unresolved: Vec<String>,
     notes: Vec<String>,
+    /// The requested packages and their reason: planned as requested even
+    /// when they are first met as a dependency.
+    requested: HashMap<String, Reason>,
 }
 
 impl<'a> Planner<'a> {
@@ -283,6 +286,12 @@ impl<'a> Planner<'a> {
 
     fn visit(&self, w: &mut Walk<'a>, dep_str: &str, requested: bool, reason: Reason, via_build: bool) -> Result<()> {
         let dep: Dependency = dep_str.parse().map_err(|e| Failure::Resolve(format!("{e}")))?;
+        // A package that is installed but itself requested (an upgrade of a
+        // library and a program using it) goes before what needs it.
+        let (requested, reason) = match w.requested.get(&dep.name) {
+            Some(r) => (true, *r),
+            None => (requested, reason),
+        };
         if !requested && self.satisfied(&dep) {
             return Ok(());
         }
@@ -359,7 +368,14 @@ impl<'a> Planner<'a> {
     /// Plan `requested` packages with their missing dependencies, dependencies first.
     /// Returns the items and informational notes.
     pub fn plan(&self, requested: &[String], reason: Reason) -> Result<(Vec<PlanItem<'a>>, Vec<String>)> {
-        let mut w = Walk { items: vec![], marks: HashMap::new(), stack: vec![], unresolved: vec![], notes: vec![] };
+        let mut w = Walk {
+            items: vec![],
+            marks: HashMap::new(),
+            stack: vec![],
+            unresolved: vec![],
+            notes: vec![],
+            requested: requested.iter().map(|r| (r.split(['<', '>', '=']).next().unwrap_or(r).trim().to_owned(), reason)).collect(),
+        };
         for r in requested {
             self.visit(&mut w, r, true, reason, false)?;
         }
@@ -470,6 +486,22 @@ mod tests {
         assert_eq!(items[2].reason, Reason::Explicit);
         assert_eq!(items[0].reason, Reason::Build);
         assert!(planner(&cfg, &r, None).plan(&["nope".into()], Reason::Explicit).is_err());
+    }
+
+    #[test]
+    fn requested_packages_come_before_what_needs_them() {
+        // lib is installed (here: assumed), app and lib are upgraded together.
+        let r = recipes(vec![entry("app", &["lib"], None), entry("lib", &[], None), entry("cmake", &[], None)]);
+        let cfg = config();
+        let mut p = planner(&cfg, &r, None);
+        p.assume.insert("lib".into());
+        let (items, _) = p.plan(&["app".into(), "lib".into()], Reason::Dependency).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["cmake", "lib", "app"]);
+        // Not requested, it is left alone.
+        let (items, _) = p.plan(&["app".into()], Reason::Dependency).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["cmake", "app"]);
     }
 
     #[test]
