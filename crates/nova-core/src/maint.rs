@@ -82,6 +82,9 @@ pub fn check_libs(root: &Path, installed: &[Installed]) -> Result<Vec<MissingLib
         // Plugins of a program may need a private library of the same package
         // that the program itself has loaded already (Discover's backends).
         let mut loaded_by_programs: HashSet<String> = HashSet::new();
+        // Modules that need a library next to them, which their program
+        // loads first (Wine's x86_64-unix/*.so need ntdll.so and win32u.so).
+        let files: HashSet<&str> = i.files.iter().filter(|f| f.is_regular()).map(|f| f.path.as_str()).collect();
         let mut unresolved: Vec<(MissingLib, bool)> = Vec::new();
         for f in i.files.iter().filter(|f| f.is_regular()) {
             let p = join_under(root, &f.path)?;
@@ -115,6 +118,8 @@ pub fn check_libs(root: &Path, installed: &[Installed]) -> Result<Vec<MissingLib
                 };
                 if found && program {
                     loaded_by_programs.insert((*lib).to_owned());
+                } else if !found && !program && !lib.contains('/') && files.contains(format!("{origin}/{lib}").as_str()) {
+                    // a sibling of the module
                 } else if !found {
                     unresolved.push((MissingLib { package: i.name().to_owned(), file: f.path.clone(), needed: (*lib).to_owned() }, !program));
                 }
@@ -338,8 +343,8 @@ mod tests {
     }
 
     /// A program with a private library (RUNPATH), a plugin that needs that
-    /// library without a RUNPATH of its own, and one that needs a library no
-    /// program of the package loads.
+    /// library without a RUNPATH of its own, one that needs a library next to
+    /// it, and one that needs a library no program of the package loads.
     #[test]
     fn plugins_may_use_the_private_library_of_their_program() {
         let root = tempfile::tempdir().unwrap();
@@ -352,14 +357,18 @@ mod tests {
         std::fs::write(r.join("p.c"), "int common(void); int plugin(void) { return common(); }\n").unwrap();
         std::fs::write(r.join("q.c"), "int other(void); int plugin2(void) { return other(); }\n").unwrap();
         std::fs::write(r.join("m.c"), "int common(void); int main(void) { return common() - 1; }\n").unwrap();
+        std::fs::write(r.join("s.c"), "int common(void); int sibling(void) { return common(); }\n").unwrap();
         cc(&["-shared", "-fPIC", "-o", "usr/lib/app/libcommon.so", "c.c"]);
         cc(&["-shared", "-fPIC", "-o", "libother.so", "o.c"]);
         cc(&["-shared", "-fPIC", "-o", "usr/lib/app/plugins/p.so", "p.c", "-Lusr/lib/app", "-lcommon"]);
         cc(&["-shared", "-fPIC", "-o", "usr/lib/app/plugins/q.so", "q.c", "-L.", "-lother"]);
+        // needs a library of the same directory, without a RUNPATH
+        cc(&["-shared", "-fPIC", "-o", "usr/lib/app/plugins/core.so", "c.c"]);
+        cc(&["-shared", "-fPIC", "-o", "usr/lib/app/plugins/s.so", "s.c", "-Lusr/lib/app/plugins", "-l:core.so"]);
         cc(&["-o", "usr/bin/app", "m.c", "-Lusr/lib/app", "-lcommon", "-Wl,-rpath,/usr/lib/app"]);
         std::fs::write(r.join("usr/lib/libc.so.6"), "").unwrap();
         let mut i = pkg("app", Reason::Explicit, &[], &[], &[]);
-        for path in ["usr/bin/app", "usr/lib/app/libcommon.so", "usr/lib/app/plugins/p.so", "usr/lib/app/plugins/q.so"] {
+        for path in ["usr/bin/app", "usr/lib/app/libcommon.so", "usr/lib/app/plugins/p.so", "usr/lib/app/plugins/q.so", "usr/lib/app/plugins/core.so", "usr/lib/app/plugins/s.so"] {
             i.files.push(crate::manifest::FileEntry { ty: crate::manifest::FileType::File, path: path.into(), mode: 0o755, owner: "0".into(), group: "0".into(), size: 0, data: "x".into() });
         }
         let missing = check_libs(r, &[i]).unwrap();
