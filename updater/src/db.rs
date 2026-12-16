@@ -59,6 +59,37 @@ pub struct Proposal {
     pub decided_at: Option<i64>,
     pub decision_reason: Option<String>,
     pub commit_id: Option<String>,
+    /// A group proposal: `package` is the group's name.
+    pub group_name: Option<String>,
+}
+
+/// One recipe of a group proposal.
+#[derive(Debug, Clone, Default)]
+pub struct Member {
+    pub package: String,
+    pub path: String,
+    pub old_version: String,
+    pub base_text: String,
+    pub text: String,
+    pub sources: Vec<SourceReport>,
+    pub lint: Vec<String>,
+    pub problem: Option<String>,
+    pub build: Option<BuildReport>,
+}
+
+fn member(r: &Row<'_>) -> rusqlite::Result<Member> {
+    let build: Option<String> = r.get("build")?;
+    Ok(Member {
+        package: r.get("package")?,
+        path: r.get("path")?,
+        old_version: r.get("old_version")?,
+        base_text: r.get("base_text")?,
+        text: r.get("text")?,
+        sources: json(r, "sources")?,
+        lint: json(r, "lint")?,
+        problem: r.get("problem")?,
+        build: build.and_then(|b| serde_json::from_str(&b).ok()),
+    })
 }
 
 impl Proposal {
@@ -116,6 +147,7 @@ fn proposal(r: &Row<'_>) -> rusqlite::Result<Proposal> {
         decided_at: r.get("decided_at")?,
         decision_reason: r.get("decision_reason")?,
         commit_id: r.get("commit_id")?,
+        group_name: r.get("group_name")?,
     })
 }
 
@@ -137,6 +169,15 @@ pub struct OnMain<'a> {
     pub release: i64,
     pub provider: Option<&'a str>,
     pub text: &'a str,
+    /// `[update] group`.
+    pub group: Option<&'a str>,
+    /// `[update] group_leader`.
+    pub leader: bool,
+}
+
+/// The member that is checked: the one marked as leader, else the first.
+pub fn leader<'a, 'b>(members: &'b [&'b OnMain<'a>]) -> Option<&'b OnMain<'a>> {
+    members.iter().find(|m| m.leader).or_else(|| members.iter().min_by_key(|m| m.name)).copied()
 }
 
 impl Db {
@@ -147,6 +188,11 @@ impl Db {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "wal")?;
+        // Older databases: the table proposals came before groups.
+        let cols: Vec<String> = conn.prepare("SELECT name FROM pragma_table_info('proposals')")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if !cols.is_empty() && !cols.iter().any(|c| c == "group_name") {
+            conn.execute_batch("ALTER TABLE proposals ADD COLUMN group_name TEXT")?;
+        }
         conn.execute_batch(include_str!("schema.sql"))?;
         Ok(Self { conn: Mutex::new(conn), audit_file: path.with_file_name("audit.log") })
     }
@@ -179,7 +225,7 @@ impl Db {
                 params![r.name, r.path, r.version, r.release, r.provider],
             )?;
             let open: Option<(i64, String, String)> = tx
-                .query_row(&format!("SELECT id, new_version, base_text FROM proposals WHERE package = ?1 AND state IN {OPEN}"), [r.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .query_row(&format!("SELECT id, new_version, base_text FROM proposals WHERE package = ?1 AND state IN {OPEN} AND group_name IS NULL"), [r.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .optional()?;
             if let Some((id, new, _)) = open.filter(|o| o.2 != r.text) {
                 if nova_recipe::vercmp(r.version, &new).is_ge() {
@@ -192,7 +238,28 @@ impl Db {
         }
         for g in gone {
             tx.execute("DELETE FROM recipes WHERE name = ?1", [&g])?;
-            tx.execute(&format!("UPDATE proposals SET state = 'superseded', decision_reason = 'removed from main', decided_at = ?2, updated_at = ?2 WHERE package = ?1 AND state IN {OPEN}"), params![g, now()])?;
+            tx.execute(&format!("UPDATE proposals SET state = 'superseded', decision_reason = 'removed from main', decided_at = ?2, updated_at = ?2 WHERE package = ?1 AND state IN {OPEN} AND group_name IS NULL"), params![g, now()])?;
+        }
+        // Group proposals start again when a member changed, came or went.
+        let groups: Vec<(i64, String, String)> =
+            tx.prepare(&format!("SELECT id, group_name, new_version FROM proposals WHERE group_name IS NOT NULL AND state IN {OPEN}"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (id, group, new) in groups {
+            let mut now_members: Vec<&OnMain<'_>> = recipes.iter().filter(|r| r.group == Some(group.as_str())).collect();
+            now_members.sort_by_key(|m| m.name);
+            let Some(lead) = leader(&now_members) else {
+                tx.execute("UPDATE proposals SET state = 'superseded', decision_reason = 'removed from main', decided_at = ?2, updated_at = ?2 WHERE id = ?1", params![id, now()])?;
+                continue;
+            };
+            if nova_recipe::vercmp(lead.version, &new).is_ge() {
+                tx.execute("UPDATE proposals SET state = 'superseded', decision_reason = 'changed on main', decided_at = ?2, updated_at = ?2 WHERE id = ?1", params![id, now()])?;
+                continue;
+            }
+            let had: Vec<(String, String)> = tx.prepare("SELECT package, base_text FROM proposal_members WHERE proposal_id = ?1 ORDER BY package")?.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            let same = had.len() == now_members.len() && had.iter().zip(&now_members).all(|(h, m)| h.0 == m.name && h.1 == m.text);
+            if !same {
+                tx.execute("UPDATE proposals SET state = 'detected', text = '', base_text = ?2, path = ?3, old_version = ?4, updated_at = ?5 WHERE id = ?1", params![id, lead.text, lead.path, lead.version, now()])?;
+                set_members(&tx, id, &now_members)?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -262,6 +329,102 @@ impl Db {
         Ok(Some(id))
     }
 
+    /// Upstream has `new` for a group, found through its leader: one
+    /// proposal for all members. Open proposals of single members end.
+    pub fn propose_group(&self, group: &str, members: &[&OnMain<'_>], new: &str) -> Result<Option<i64>> {
+        let lead = leader(members).context("a group without members")?;
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let t = now();
+        let open: Option<(i64, String)> = tx
+            .query_row(&format!("SELECT id, new_version FROM proposals WHERE package = ?1 AND state IN {OPEN}"), [group], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if open.as_ref().is_some_and(|o| o.1 == new) {
+            return Ok(None);
+        }
+        let failed: Option<i64> = tx
+            .query_row("SELECT id FROM proposals WHERE package = ?1 AND new_version = ?2 AND state = 'failed' AND group_name IS NOT NULL ORDER BY id DESC LIMIT 1", [group, new], |r| r.get(0))
+            .optional()?;
+        if let Some((old, _)) = &open {
+            tx.execute("UPDATE proposals SET state = 'superseded', decided_at = ?2, updated_at = ?2 WHERE id = ?1", params![old, t])?;
+        }
+        let id = if let Some(id) = failed {
+            tx.execute("UPDATE proposals SET state = 'detected', text = '', old_version = ?2, base_text = ?3, path = ?4, updated_at = ?5 WHERE id = ?1", params![id, lead.version, lead.text, lead.path, t])?;
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO proposals (package, path, old_version, new_version, state, base_text, created_at, updated_at, group_name) VALUES (?1, ?2, ?3, ?4, 'detected', ?5, ?6, ?6, ?1)",
+                params![group, lead.path, lead.version, new, lead.text, t],
+            )?;
+            tx.last_insert_rowid()
+        };
+        set_members(&tx, id, members)?;
+        let reason = format!("part of the group proposal {group} {new}");
+        for m in members {
+            tx.execute(&format!("UPDATE proposals SET state = 'superseded', superseded_by = ?2, decision_reason = ?3, decided_at = ?4, updated_at = ?4 WHERE package = ?1 AND group_name IS NULL AND (state = 'failed' OR state IN {OPEN})"), params![m.name, id, reason, t])?;
+        }
+        if let Some((old, _)) = open {
+            tx.execute("UPDATE proposals SET superseded_by = ?2 WHERE id = ?1", [old, id])?;
+        }
+        tx.execute("UPDATE proposals SET state = 'superseded', superseded_by = ?3, updated_at = ?4 WHERE package = ?1 AND state = 'failed' AND id != ?2", params![group, id, id, t])?;
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    /// The recipes of a group proposal, by name.
+    pub fn members(&self, id: i64) -> Result<Vec<Member>> {
+        self.rows("SELECT * FROM proposal_members WHERE proposal_id = ?1 ORDER BY package", [id], member)
+    }
+
+    /// Like `found`, with what was found for every member.
+    pub fn found_group(&self, p: &Proposal, from: &str, f: &Findings<'_>, members: &[Member]) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "UPDATE proposals SET state = ?3, text = ?4, flags = ?5, reasons = ?6, sources = ?7, lint = ?8, build = NULL, updated_at = ?9 WHERE id = ?1 AND state = ?2 AND base_text = ?10",
+            params![p.id, from, f.state, f.text, serde_json::to_string(f.flags)?, serde_json::to_string(f.reasons)?, serde_json::to_string(f.sources)?, serde_json::to_string(f.lint)?, now(), p.base_text],
+        )?;
+        if n > 0 {
+            for m in members {
+                tx.execute(
+                    "UPDATE proposal_members SET text = ?3, sources = ?4, lint = ?5, problem = ?6, build = NULL WHERE proposal_id = ?1 AND package = ?2 AND base_text = ?7",
+                    params![p.id, m.package, m.text, serde_json::to_string(&m.sources)?, serde_json::to_string(&m.lint)?, m.problem, m.base_text],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Like `built`, with the report of every member.
+    pub fn built_group(&self, p: &Proposal, state: &str, flags: &[String], reasons: &[String], b: &BuildReport, members: &[(String, BuildReport)]) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "UPDATE proposals SET state = ?2, flags = ?3, reasons = ?4, build = ?5, updated_at = ?6 WHERE id = ?1 AND state = 'building' AND text = ?7",
+            params![p.id, state, serde_json::to_string(flags)?, serde_json::to_string(reasons)?, serde_json::to_string(b)?, now(), p.text],
+        )?;
+        if n > 0 {
+            for (name, r) in members {
+                tx.execute("UPDATE proposal_members SET build = ?3 WHERE proposal_id = ?1 AND package = ?2", params![p.id, name, serde_json::to_string(r)?])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// A proposal for a single member of a group ends.
+    pub fn end_single(&self, id: i64, reason: &str) -> Result<()> {
+        self.c().execute("UPDATE proposals SET state = 'superseded', decision_reason = ?2, decided_at = ?3, updated_at = ?3 WHERE id = ?1 AND group_name IS NULL", params![id, reason, now()])?;
+        Ok(())
+    }
+
+    /// The package is checked through its group's leader.
+    pub fn checked_with_group(&self, package: &str, next: i64) -> Result<()> {
+        self.c().execute("UPDATE recipes SET last_error = NULL, last_check = ?2, next_check = ?3 WHERE name = ?1", params![package, now(), next])?;
+        Ok(())
+    }
+
     pub fn get(&self, id: i64) -> Result<Option<Proposal>> {
         Ok(self.c().query_row("SELECT * FROM proposals WHERE id = ?1", [id], proposal).optional()?)
     }
@@ -316,7 +479,7 @@ impl Db {
     }
 
     pub fn edited(&self, id: i64, text: &str) -> Result<bool> {
-        Ok(self.c().execute("UPDATE proposals SET text = ?2, edited = 1, state = 'detected', updated_at = ?3 WHERE id = ?1 AND state IN ('pending','needs_manual','snoozed')", params![id, text, now()])? > 0)
+        Ok(self.c().execute("UPDATE proposals SET text = ?2, edited = 1, state = 'detected', updated_at = ?3 WHERE id = ?1 AND state IN ('pending','needs_manual','snoozed') AND group_name IS NULL", params![id, text, now()])? > 0)
     }
 
     pub fn merged(&self, id: i64, commit: &str) -> Result<()> {
@@ -489,4 +652,13 @@ impl Db {
         self.c().execute("INSERT OR REPLACE INTO meta VALUES (?1, ?2)", [key, value])?;
         Ok(())
     }
+}
+
+/// Replace the members of a group proposal.
+fn set_members(tx: &rusqlite::Transaction<'_>, id: i64, members: &[&OnMain<'_>]) -> Result<()> {
+    tx.execute("DELETE FROM proposal_members WHERE proposal_id = ?1", [id])?;
+    for m in members {
+        tx.execute("INSERT INTO proposal_members (proposal_id, package, path, old_version, base_text) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, m.name, m.path, m.version, m.text])?;
+    }
+    Ok(())
 }

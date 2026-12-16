@@ -29,15 +29,33 @@
 </li>{% endfor %}</ul>{% endif %}
 {% if has_log %}<p><a href="/proposals/{{ p.id }}/log/verify">Download and signature log</a></p>{% endif %}
 
-<h2>Recipe</h2>
+{% if !members.is_empty() %}
+<h2>Packages ({{ members.len() }})</h2>
+<p class="hint">One update for all of them: they are built together, in the order they need each other, and approved as one commit.</p>
+<div class="scroll"><table>
+<thead><tr><th>Package</th><th>Version</th><th>Verified</th><th>Test build</th></tr></thead>
+<tbody>
+{% for m in members %}<tr>
+  <td>{{ m.package }}</td>
+  <td class="ver">{{ m.old }} → <strong>{{ p.new_version }}</strong></td>
+  <td>{% if !m.problem.is_empty() %}<span class="err">{{ m.problem }}</span>{% else if m.diff.is_empty() %}—{% else %}<span class="ok">yes</span>{% endif %}</td>
+  <td>{% if !m.build.is_empty() %}<span class="state {{ m.build_class }}">{{ m.build }}</span>{% if !m.note.is_empty() %} {{ m.note }}{% endif %}{% else %}—{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table></div>
+{% endif %}
+
+<h2>Recipe{% if !members.is_empty() %}s{% endif %}</h2>
 {% if !p.lint.is_empty() %}<div class="notice"><strong>New messages from nova lint</strong><ul>{% for l in p.lint %}<li>{{ l }}</li>{% endfor %}</ul></div>{% endif %}
-{% if diff.is_empty() %}<p class="empty">No change yet.</p>{% else %}
+{% if !members.is_empty() %}
+{% for m in members %}{% if !m.diff.is_empty() %}<details><summary>{{ m.package }}</summary>
+<pre class="diff">{% for l in m.diff %}<span class="{{ l.0 }}">{{ l.1 }}</span>{% endfor %}</pre></details>{% endif %}{% endfor %}
+{% else if diff.is_empty() %}<p class="empty">No change yet.</p>{% else %}
 <pre class="diff">{% for l in diff %}<span class="{{ l.0 }}">{{ l.1 }}</span>{% endfor %}</pre>{% endif %}
 
 <h2>Test build</h2>
 {% if let Some(b) = p.build %}
 <p><span class="state {% if b.status == "passed" %}good{% else if b.status == "failed" %}bad{% endif %}">{{ b.status }}</span>{% if b.seconds > 0 %} in {{ b.seconds }} s{% endif %}{% if !b.note.is_empty() %} — {{ b.note }}{% endif %}{% if b.log.is_some() %} · <a href="/proposals/{{ p.id }}/log/build">log</a>{% endif %}</p>
-{% if b.status == "passed" %}
+{% if b.status == "passed" && members.is_empty() %}
 <dl class="facts">
   <dt>Compared with</dt><dd>{% if let Some(v) = b.compared_with %}{{ p.package }} {{ v }} in the build image{% else %}nothing, the build image has no {{ p.package }}{% endif %}</dd>
   <dt>Installed size</dt><dd>{% if let Some(s) = size_old %}{{ s }} → {% endif %}{{ size_new }}</dd>
@@ -63,7 +81,7 @@
 <form method="post" action="/proposals/{{ p.id }}/approve" class="stack">
   <input type="hidden" name="csrf" value="{{ page.csrf }}">
   {% if !warnings.is_empty() %}<p class="hint">Needs a fresh code because of: {{ warnings }}.</p><label>Code from the authenticator app <input name="code" autocomplete="one-time-code" inputmode="numeric" required></label>{% endif %}
-  <button class="primary">Approve and commit to main</button>
+  <button class="primary">Approve and commit to main{% if !members.is_empty() %} ({{ members.len() }} recipes, one commit){% endif %}</button>
 </form>
 {% endif %}
 <form method="post" action="/proposals/{{ p.id }}/reject" class="stack">
@@ -80,7 +98,7 @@
 {% endif %}
 </div>
 <p class="actions">
-{% if p.state == "pending" || p.state == "needs_manual" || p.state == "snoozed" %}<a class="button" href="/proposals/{{ p.id }}/edit">Edit the recipe</a>{% endif %}
+{% if members.is_empty() && (p.state == "pending" || p.state == "needs_manual" || p.state == "snoozed") %}<a class="button" href="/proposals/{{ p.id }}/edit">Edit the recipe</a>{% endif %}
 </p>
 {% if p.state != "building" && p.state != "verifying" && p.state != "detected" %}
 <form method="post" action="/proposals/{{ p.id }}/again" class="actions">

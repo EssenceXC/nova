@@ -56,6 +56,16 @@ fn recipe(port: u16, version: &str) -> String {
     )
 }
 
+/// A member of the group `g`.
+fn member(port: u16, name: &str, version: &str, extra: &str) -> String {
+    let sha = auth::sha(&format!("/{name}-{version}.tar.gz"));
+    format!(
+        "[package]\nname = \"{name}\"\nversion = \"{version}\"\nrelease = 1\ndescription = \"test\"\nlicense = \"MIT\"\n\n{extra}\
+         [[source]]\nurl = \"http://127.0.0.1:{port}/{name}-${{version}}.tar.gz\"\nsha256 = \"{sha}\"\n\n[build]\nsystem = \"autotools\"\n\n\
+         [update]\nprovider = \"html\"\nurl = \"https://g.test/\"\nregex = 'g-([0-9.]+)'\ngroup = \"g\"\n"
+    )
+}
+
 impl Setup {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -65,6 +75,13 @@ impl Setup {
         std::fs::create_dir_all(seed.join("core/x")).unwrap();
         std::fs::write(seed.join("repo.toml"), "format_version = 1\nname = \"t\"\n").unwrap();
         std::fs::write(seed.join("core/x/recipe.toml"), recipe(port, "1.0")).unwrap();
+        for (name, extra) in [("ga", ""), ("gb", "[dependencies]\nbuild = [\"ga\"]\n\n")] {
+            std::fs::create_dir_all(seed.join(format!("core/{name}"))).unwrap();
+            std::fs::write(seed.join(format!("core/{name}/recipe.toml")), member(port, name, "1.0", extra)).unwrap();
+        }
+        // gb is the leader
+        let gb = seed.join("core/gb/recipe.toml");
+        std::fs::write(&gb, std::fs::read_to_string(&gb).unwrap() + "group_leader = true\n").unwrap();
         let cfg: Config = toml::from_str(&format!(
             "data_dir = \"{0}/data\"\n[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{ORIGIN}\"\n[repo]\nbare_path = \"{0}/r.git\"\nsigning_key = \"{1}\"\npublish = [\"{0}/mirror.git\"]\n",
             d.display(),
@@ -375,4 +392,80 @@ fn publishing() {
     pipeline::publish(&t.app).unwrap();
     assert_eq!(at("main"), other);
     assert!(!t.app.db.meta(&format!("publish error {}", mirror.display())).unwrap().unwrap().is_empty());
+}
+
+/// The members of `g` on main, as the pipeline sees them.
+fn group_members(t: &Setup) -> Vec<(String, String, nova_recipe::repo::RecipeEntry)> {
+    let tree = t.app.tree().unwrap();
+    ["ga", "gb"].iter().map(|n| {
+        let e = tree.index.get(n).unwrap();
+        (tree.path_of(e), std::fs::read_to_string(&e.path).unwrap(), e.clone())
+    }).collect()
+}
+
+#[test]
+fn group_proposals() {
+    let t = Setup::new();
+    let members = group_members(&t);
+    let on: Vec<_> = members.iter().map(|(p, text, e)| on_main(p, text, e)).collect();
+    let refs: Vec<_> = on.iter().collect();
+    assert_eq!(crate::db::leader(&refs).unwrap().name, "gb");
+    // one proposal of a member from before groups
+    let single = t.app.db.propose(&on[0], "1.1").unwrap().unwrap();
+    let id = t.app.db.propose_group("g", &refs, "1.1").unwrap().expect("a new proposal");
+    assert_eq!(t.state(single), "superseded", "it is part of the group now");
+    assert!(t.app.db.propose_group("g", &refs, "1.1").unwrap().is_none());
+    t.prepare();
+    let p = t.app.db.get(id).unwrap().unwrap();
+    assert_eq!((p.state.as_str(), p.package.as_str(), p.old_version.as_str(), p.group_name.as_deref()), ("pending", "g", "1.0", Some("g")), "{:?}", p.reasons);
+    let m = t.app.db.members(id).unwrap();
+    assert!(m.iter().all(|m| m.text.contains("\"1.1\"") && m.problem.is_none() && m.sources.len() == 1), "{m:?}");
+    let order: Vec<&str> = pipeline::build_order(&m).iter().map(|m| m.package.as_str()).collect();
+    assert_eq!(order, ["ga", "gb"]);
+
+    // a member changes on main: verified again, with the new text
+    let ga = &members[0];
+    t.app.commit(&ga.0, &ga.1.replace("license = \"MIT\"", "license = \"ISC\""), "ga: by hand\n", |_| Ok(())).unwrap();
+    t.app.reload().unwrap();
+    assert_eq!(t.state(id), "detected");
+    t.prepare();
+    assert_eq!(t.state(id), "pending");
+    assert!(t.app.db.members(id).unwrap()[0].text.contains("ISC"));
+
+    // one commit for all
+    let commit = pipeline::approve(&t.app, id, "admin", "ip").unwrap();
+    let files = t.git(&["show", "--name-only", "--format=%B", &commit]);
+    assert!(files.starts_with("g: 1.0 -> 1.1 (2 packages)") && files.contains("core/ga/recipe.toml") && files.contains("core/gb/recipe.toml"), "{files}");
+    assert!(t.git(&["show", "main:core/gb/recipe.toml"]).contains("\"1.1\""));
+    assert_eq!(t.state(id), "merged");
+
+    // a member that cannot be verified: the whole group needs work
+    let members = group_members(&t);
+    let on: Vec<_> = members.iter().map(|(p, text, e)| on_main(p, text, e)).collect();
+    let id = t.app.db.propose_group("g", &on.iter().collect::<Vec<_>>(), "9.9").unwrap().unwrap();
+    t.prepare();
+    let p = t.app.db.get(id).unwrap().unwrap();
+    assert!(p.state == "needs_manual" && p.reasons.len() == 2 && p.reasons[0].starts_with("ga: "), "{:?}", p.reasons);
+    assert!(pipeline::approve(&t.app, id, "admin", "ip").is_err());
+}
+
+#[test]
+fn single_proposals_of_members_end() {
+    let t = Setup::new();
+    let members = group_members(&t);
+    let ga = on_main(&members[0].0, &members[0].1, &members[0].2);
+    let id = t.app.db.propose(&ga, "1.1").unwrap().unwrap();
+    t.app.db.checked("gb", Ok("1.0"), now() + 3600).unwrap();
+    t.prepare();
+    let p = t.app.db.get(id).unwrap().unwrap();
+    assert_eq!(p.state, "superseded");
+    assert!(t.app.db.due().unwrap().contains(&"gb".to_owned()), "the leader is asked at once");
+    // a ready one ends when the updater starts
+    let id = t.app.db.propose(&ga, "1.2").unwrap().unwrap();
+    t.prepare();
+    assert_eq!(t.state(id), "superseded");
+    let id = t.app.db.propose(&ga, "1.3").unwrap().unwrap();
+    assert!(t.app.db.set_state(id, &["detected"], "pending").unwrap());
+    pipeline::end_moved(&t.app).unwrap();
+    assert_eq!(t.state(id), "superseded");
 }

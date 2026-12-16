@@ -72,7 +72,7 @@ impl Git {
 
     /// A signed commit on top of `parent` that replaces one file, and `main`
     /// moved to it. Fails if `main` is not at `parent` any more.
-    pub fn commit_file(&self, parent: &str, path: &str, content: &[u8], message: &str) -> Result<String> {
+    pub fn commit_files(&self, parent: &str, files: &[(&str, &[u8])], message: &str) -> Result<String> {
         let tmp = TempIndex::new(&self.dir);
         let indexed = |args: &[&str]| {
             let mut c = self.git(args);
@@ -80,8 +80,10 @@ impl Git {
             c
         };
         run(indexed(&["read-tree", parent]), b"")?;
-        let blob = line(run(self.git(&["hash-object", "-w", "--stdin"]), content)?);
-        run(indexed(&["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{path}")]), b"")?;
+        for (path, content) in files {
+            let blob = line(run(self.git(&["hash-object", "-w", "--stdin"]), content)?);
+            run(indexed(&["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{path}")]), b"")?;
+        }
         let tree = line(run(indexed(&["write-tree"]), b"")?);
         self.commit_tree(&tree, Some(parent), message)
     }

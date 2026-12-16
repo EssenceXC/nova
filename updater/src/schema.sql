@@ -32,7 +32,24 @@ CREATE TABLE IF NOT EXISTS proposals (
   updated_at INTEGER NOT NULL,
   decided_at INTEGER,
   decision_reason TEXT,
-  commit_id TEXT
+  commit_id TEXT,
+  group_name TEXT                  -- a group proposal, see proposal_members
+);
+-- A group proposal (docs/updater.md §3): `package` is the group's name,
+-- `path`, `old_version` and `base_text` are the leader's; the members are in
+-- proposal_members. `group_name` is added to older databases by Db::open.
+CREATE TABLE IF NOT EXISTS proposal_members (
+  proposal_id INTEGER NOT NULL,
+  package TEXT NOT NULL,
+  path TEXT NOT NULL,
+  old_version TEXT NOT NULL,
+  base_text TEXT NOT NULL,
+  text TEXT NOT NULL DEFAULT '',
+  sources TEXT NOT NULL DEFAULT '[]',
+  lint TEXT NOT NULL DEFAULT '[]',
+  problem TEXT,                    -- why verifying it failed
+  build TEXT,                      -- JSON, see build.rs
+  PRIMARY KEY (proposal_id, package)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_proposal ON proposals(package)
   WHERE state IN ('detected','verifying','building','pending','needs_manual','snoozed');

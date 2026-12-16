@@ -17,7 +17,7 @@ use nova_recipe::vercmp;
 use crate::app::App;
 use crate::auth;
 use crate::cve::Cve;
-use crate::db::{Audit, Proposal, RecipeRow, now};
+use crate::db::{Audit, Member, Proposal, RecipeRow, now};
 use crate::pipeline::{self, WARNINGS};
 
 type S = State<Arc<App>>;
@@ -248,7 +248,8 @@ fn flag_name(f: &str) -> (&'static str, &'static str) {
 
 /// Nothing in it needs a closer look: signed, built, no warnings.
 fn harmless(p: &Proposal) -> bool {
-    p.state == "pending" && warnings(p).is_empty() && p.build.as_ref().is_some_and(|b| b.status == "passed") && p.sources.iter().all(|s| s.unchanged || s.signer.is_some())
+    // A group is always looked at on its own.
+    p.group_name.is_none() && p.state == "pending" && warnings(p).is_empty() && p.build.as_ref().is_some_and(|b| b.status == "passed") && p.sources.iter().all(|s| s.unchanged || s.signer.is_some())
 }
 
 fn warnings(p: &Proposal) -> Vec<&'static str> {
@@ -261,6 +262,9 @@ fn row(app: &App, p: &Proposal) -> Result<Row> {
     let cvss = fixed.iter().filter_map(|c| c.cvss).fold(if fixed.is_empty() { -1.0 } else { 0.0 }, f64::max);
     if p.is_open() && !fixed.is_empty() {
         badges.push(Badge { text: if let [one] = &fixed[..] { format!("fixes {}", one.id) } else { format!("fixes {} CVEs", fixed.len()) }, class: "good" });
+    }
+    if p.group_name.is_some() {
+        badges.push(Badge { text: format!("group of {}", app.db.members(p.id)?.len()), class: "" });
     }
     badges.extend(p.flags.iter().map(|f| flag_name(f)).map(|(t, class)| Badge { text: t.into(), class }));
     let (state, state_class) = state_name(&p.state);
@@ -438,7 +442,37 @@ struct ProposalPage {
     remaining: Vec<Cve>,
     warnings: String,
     next_week: String,
+    /// A group proposal's recipes.
+    members: Vec<MemberRow>,
     p: Proposal,
+}
+
+struct MemberRow {
+    package: String,
+    old: String,
+    problem: String,
+    /// Status of its test build, `""` before.
+    build: String,
+    build_class: &'static str,
+    note: String,
+    diff: Vec<(&'static str, String)>,
+}
+
+fn member_row(m: Member) -> MemberRow {
+    let b = m.build.unwrap_or_default();
+    MemberRow {
+        diff: if m.text.is_empty() { vec![] } else { diff(&m.base_text, &m.text) },
+        build_class: match b.status.as_str() {
+            "passed" => "good",
+            "failed" => "bad",
+            _ => "",
+        },
+        build: b.status,
+        note: b.note,
+        problem: m.problem.unwrap_or_default(),
+        old: m.old_version,
+        package: m.package,
+    }
 }
 
 fn diff(old: &str, new: &str) -> Vec<(&'static str, String)> {
@@ -490,7 +524,8 @@ async fn proposal_page(State(app): S, Extension(s): Extension<Session>, Path(id)
         homepage: link(recipe.and_then(|r| r.package.homepage.as_ref())),
         has_log: log("verify"),
         has_build_log: log("build"),
-        diff: if p.text.is_empty() { vec![] } else { diff(&p.base_text, &p.text) },
+        diff: if p.text.is_empty() || p.group_name.is_some() { vec![] } else { diff(&p.base_text, &p.text) },
+        members: if p.group_name.is_some() { app.db.members(id)?.into_iter().map(member_row).collect() } else { vec![] },
         size_old: b.size_old.map(size),
         size_new: size(b.size_new),
         lists,

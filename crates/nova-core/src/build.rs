@@ -497,6 +497,67 @@ pub struct BuildRequest<'a> {
     /// Package the recipe's `[binary]` instead of building (origin
     /// `upstream-binary`).
     pub binary: bool,
+    /// Take the cached package of this exact build instead of building
+    /// again, if there is one (see [`cached_build`]).
+    pub reuse: bool,
+}
+
+/// The cached `.nova` that this request would produce again: same name and
+/// version, recipe (`recipe.toml` and `files/`), options, origin, compiler
+/// and linker flags and runtime dependencies, and every library it needs is
+/// present where the loader looks (`/usr/lib`, `/usr/lib32` for `-32`).
+/// The inner `Err` says why it cannot be reused.
+pub fn cached_build(cfg: &Config, req: &BuildRequest<'_>) -> Result<std::result::Result<PathBuf, String>> {
+    let r = &req.entry.recipe;
+    let name = req.variant.package_name(&r.package.name);
+    let full = r.full_version();
+    let prefix = format!("{name}-{full}-");
+    let Ok(dir) = fs::read_dir(&cfg.paths.pkg_cache) else { return Ok(Err("not built yet".into())) };
+    let Some(file) = dir
+        .filter_map(|e| Some(e.ok()?.path()))
+        .find(|p| p.file_name().and_then(|f| f.to_str()).is_some_and(|f| f.starts_with(&prefix) && f.ends_with(".nova") && !f[prefix.len()..].contains('-')))
+    else {
+        return Ok(Err("not built yet".into()));
+    };
+    if !req.overlay.is_empty() {
+        return Ok(Err("built against staged packages".into()));
+    }
+    let Ok(meta) = crate::archive::read_meta(&file) else { return Ok(Err("unreadable".into())) };
+    let m = &meta.manifest;
+    let origin = if req.binary {
+        Origin::UpstreamBinary
+    } else if r.build.system == BuildSystem::Binary {
+        Origin::BinaryOnly
+    } else {
+        Origin::Source
+    };
+    let mut deps = req.runtime_deps.clone();
+    deps.sort();
+    let mut had = m.dependencies.runtime.clone();
+    had.sort();
+    let differs = if m.package.name != name || m.full_version() != full {
+        Some("another package")
+    } else if m.build.recipe_sha256 != package::recipe_sha256(&req.entry.dir)? {
+        Some("the recipe changed")
+    } else if m.options != req.options {
+        Some("other options")
+    } else if m.package.origin != origin {
+        Some("another origin")
+    } else if m.build.cflags != cfg.nova.build.cflags || m.build.ldflags != cfg.nova.build.ldflags {
+        Some("other compiler flags")
+    } else if had != deps {
+        Some("other runtime dependencies")
+    } else {
+        None
+    };
+    if let Some(why) = differs {
+        return Ok(Err(why.into()));
+    }
+    let libdir = cfg.paths.root.join(if req.variant == Variant::Multilib { "usr/lib32" } else { "usr/lib" });
+    if let Some(missing) = m.sonames.needs.iter().find(|so| !libdir.join(so).exists()) {
+        return Ok(Err(format!("{missing} is missing")));
+    }
+    Ok(Ok(file))
 }
 
 /// The `[binary]` section as a source (same verification rules).
@@ -529,6 +590,17 @@ pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Resul
     let log_path = cfg.paths.build_logs.join(format!("{name}-{full}-{}.log", req.tag));
     let mut log = OpenOptions::new().create(true).truncate(true).write(true).open(&log_path)
         .with_context(|| format!("creating {}", log_path.display()))?;
+
+    if req.reuse {
+        match cached_build(cfg, req)? {
+            Ok(file) => {
+                writeln!(out, ":: {name} {full}: reusing the cached build")?;
+                writeln!(log, ":: reused {}", file.display())?;
+                return Ok(file);
+            }
+            Err(why) => writeln!(log, ":: not reusing a cached build: {why}")?,
+        }
+    }
 
     let wd = WorkDir::new(cfg.paths.build_dir.join(format!("{name}-{full}")));
     util::remove_dir_all_if_exists(&wd.root)?;

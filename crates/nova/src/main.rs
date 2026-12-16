@@ -107,6 +107,10 @@ struct BuildFlags {
     /// Build from source even if prefer_binary/package.toml say binary
     #[arg(long, conflicts_with = "binary")]
     source: bool,
+    /// Install a cached build instead of building again when recipe,
+    /// options and flags are the same and its libraries are present
+    #[arg(long)]
+    reuse: bool,
 }
 
 impl BuildFlags {
@@ -749,6 +753,7 @@ fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags
                     tag: txid.to_string(),
                     overlay: staged.clone(),
                     binary: false,
+                    reuse: false,
                 };
                 let file = build::build(cfg, &req, &mut Out).map_err(|e| e.context(format!("rebuild of {name} ({why})")))?;
                 // Reason::Dependency keeps the installed reason.
@@ -785,6 +790,8 @@ fn build_and_apply(ctx: &Ctx, recipes: &Recipes, items: Vec<PlanItem<'_>>, flags
                 tag: txid.to_string(),
                 overlay: vec![],
                 binary: it.binary,
+                // A rebuild of the installed version is asked for explicitly.
+                reuse: flags.reuse && it.installed.as_deref() != Some(it.found.full_version().as_str()),
             };
             let file = build::build(cfg, &req, &mut out)?;
             pending.push(Op::Install { file, reason: it.reason, repo: it.found.source.name.clone() });
@@ -1015,7 +1022,7 @@ fn cmd_build(ctx: &Ctx, package: String, flags: BuildFlags, output: Option<PathB
         let (items, _) = planner.plan(std::slice::from_ref(&package), Reason::Explicit)?;
         let missing: Vec<String> = items.into_iter().map(|i| i.name).filter(|n| n != &found.package_name()).collect();
         if !missing.is_empty() {
-            cmd_install(ctx, missing, BuildFlags { allow_unsigned: flags.allow_unsigned, assume_installed: flags.assume_installed.clone(), ..BuildFlags::default() }, true, false, vec![])?;
+            cmd_install(ctx, missing, BuildFlags { allow_unsigned: flags.allow_unsigned, assume_installed: flags.assume_installed.clone(), reuse: flags.reuse, ..BuildFlags::default() }, true, false, vec![])?;
             if ctx.dry_run {
                 return Ok(());
             }
@@ -1064,6 +1071,7 @@ fn cmd_build(ctx: &Ctx, package: String, flags: BuildFlags, output: Option<PathB
         tag: "build".into(),
         overlay: vec![],
         binary,
+        reuse: false,
     };
     let file = build::build(cfg, &req, &mut Out)?;
     println!(":: {}", file.display());

@@ -82,18 +82,28 @@ impl App {
     /// Commit one changed file to `main`. `check` decides, with the text that
     /// is there now, whether that is still right.
     pub fn commit(&self, path: &str, content: &str, message: &str, check: impl FnOnce(Option<&str>) -> Result<()>) -> Result<String> {
+        self.commit_files(&[(path, content)], message, |now| check(now[0].as_deref()))
+    }
+
+    /// Commit changed files to `main` as one commit. `check` gets the texts
+    /// that are there now, in the same order.
+    pub fn commit_files(&self, files: &[(&str, &str)], message: &str, check: impl FnOnce(&[Option<String>]) -> Result<()>) -> Result<String> {
         let _w = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         self.reload_locked()?;
         let tree = self.tree()?;
-        check(std::fs::read_to_string(tree.dir.join(path)).ok().as_deref())?;
-        self.git.commit_file(&tree.commit, path, content.as_bytes(), message)
+        let now: Vec<Option<String>> = files.iter().map(|(p, _)| std::fs::read_to_string(tree.dir.join(p)).ok()).collect();
+        check(&now)?;
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(p, c)| (*p, c.as_bytes())).collect();
+        self.git.commit_files(&tree.commit, &files, message)
     }
 }
 
 pub fn on_main<'a>(path: &'a str, text: &'a str, e: &'a RecipeEntry) -> OnMain<'a> {
     let r = &e.recipe;
     let provider = r.update.as_ref().filter(|u| !u.disabled && u.provider != Provider::None).map(|u| provider_name(u.provider));
-    OnMain { name: &r.package.name, path, version: &r.package.version, release: r.package.release, provider, text }
+    let group = r.update.as_ref().filter(|u| !u.disabled).and_then(|u| u.group.as_deref()).filter(|g| !g.is_empty());
+    let leader = r.update.as_ref().is_some_and(|u| u.group_leader);
+    OnMain { name: &r.package.name, path, version: &r.package.version, release: r.package.release, provider, text, group, leader }
 }
 
 fn provider_name(p: Provider) -> &'static str {
