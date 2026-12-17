@@ -578,12 +578,31 @@ fn binary_source(b: &nova_recipe::schema::Binary) -> nova_recipe::schema::Source
     }
 }
 
+/// Total memory of the machine in GiB (MemTotal), if known.
+fn memory_gib() -> Option<u64> {
+    let m = fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: u64 = m.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;
+    Some(kib / (1024 * 1024))
+}
+
+/// `jobs`, but no more than fit into `memory` when each needs `per_job` GiB
+/// (at least one).
+pub fn jobs_for_memory(jobs: u32, per_job: Option<u32>, memory: Option<u64>) -> u32 {
+    match (per_job, memory) {
+        (Some(per), Some(mem)) if per > 0 => jobs.min(((mem / u64::from(per)).max(1)).min(u64::from(u32::MAX)) as u32),
+        _ => jobs,
+    }
+}
+
 /// Fetch, build and package. Returns the path of the `.nova` file in the cache.
 pub fn build(cfg: &Config, req: &BuildRequest<'_>, out: &mut dyn Write) -> Result<PathBuf> {
     let r = &req.entry.recipe;
     let name = req.variant.package_name(&r.package.name);
     let full = r.full_version();
-    let jobs = cfg.jobs();
+    let jobs = jobs_for_memory(cfg.jobs(), r.build.job_memory_gib, memory_gib());
+    if jobs < cfg.jobs() {
+        writeln!(out, ":: {name}: {jobs} parallel jobs ({} GiB each)", r.build.job_memory_gib.unwrap_or(0))?;
+    }
     let epoch = source_date_epoch(req.entry);
 
     fs::create_dir_all(&cfg.paths.build_logs)?;
@@ -757,6 +776,15 @@ fn print_tail(path: &Path, n: usize, out: &mut dyn Write) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jobs_fit_into_memory() {
+        assert_eq!(jobs_for_memory(16, Some(4), Some(31)), 7);
+        assert_eq!(jobs_for_memory(4, Some(4), Some(64)), 4);
+        assert_eq!(jobs_for_memory(16, Some(8), Some(4)), 1);
+        assert_eq!(jobs_for_memory(16, None, Some(4)), 16);
+        assert_eq!(jobs_for_memory(16, Some(4), None), 16);
+    }
 
     fn recipe(extra: &str, system: &str) -> Recipe {
         let text = format!(

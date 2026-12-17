@@ -264,6 +264,10 @@ pub struct Build {
     pub check: bool,
     #[serde(default = "yes")]
     pub parallel: bool,
+    /// Memory one build job needs at most (GiB): `${jobs}` is then at most
+    /// the machine's memory divided by this (WebKit, Chromium-sized builds).
+    #[serde(default)]
+    pub job_memory_gib: Option<u32>,
     #[serde(default)]
     pub compiler: Compiler,
     #[serde(default)]
