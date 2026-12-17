@@ -120,6 +120,9 @@ pub fn check_libs(root: &Path, installed: &[Installed]) -> Result<Vec<MissingLib
                     loaded_by_programs.insert((*lib).to_owned());
                 } else if !found && !program && !lib.contains('/') && files.contains(format!("{origin}/{lib}").as_str()) {
                     // a sibling of the module
+                } else if !found && !program && !lib.contains('/') && files.iter().any(|p| p.strip_prefix(origin).and_then(|r| r.strip_prefix('/')).is_some_and(|r| r.ends_with(&format!("/{lib}")))) {
+                    // below the module's directory: its program loads it by
+                    // path first (OpenJDK's lib/*.so need lib/server/libjvm.so)
                 } else if !found {
                     unresolved.push((MissingLib { package: i.name().to_owned(), file: f.path.clone(), needed: (*lib).to_owned() }, !program));
                 }
@@ -374,6 +377,30 @@ mod tests {
         let missing = check_libs(r, &[i]).unwrap();
         let missing: Vec<_> = missing.iter().map(|m| (m.file.as_str(), m.needed.as_str())).collect();
         assert_eq!(missing, [("usr/lib/app/plugins/q.so", "libother.so")]);
+    }
+
+    /// OpenJDK: java loads lib/server/libjvm.so by path; the modules in lib/
+    /// need it without a RUNPATH to it. A library elsewhere still counts as missing.
+    #[test]
+    fn modules_may_use_a_library_below_their_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        let cc = |args: &[&str]| assert!(std::process::Command::new("cc").args(args).current_dir(r).status().unwrap().success());
+        std::fs::create_dir_all(r.join("usr/lib/jvm/j/lib/server")).unwrap();
+        std::fs::create_dir_all(r.join("usr/lib/jvm/j/other")).unwrap();
+        std::fs::write(r.join("v.c"), "int jvm(void) { return 1; }\n").unwrap();
+        std::fs::write(r.join("z.c"), "int jvm(void); int zip(void) { return jvm(); }\n").unwrap();
+        cc(&["-shared", "-fPIC", "-Wl,-soname,libjvm.so", "-o", "usr/lib/jvm/j/lib/server/libjvm.so", "v.c"]);
+        cc(&["-shared", "-fPIC", "-o", "usr/lib/jvm/j/lib/libzip.so", "z.c", "-Lusr/lib/jvm/j/lib/server", "-ljvm"]);
+        cc(&["-shared", "-fPIC", "-o", "usr/lib/jvm/j/other/libx.so", "z.c", "-Lusr/lib/jvm/j/lib/server", "-ljvm"]);
+        std::fs::write(r.join("usr/lib/libc.so.6"), "").unwrap();
+        let mut i = pkg("jdk", Reason::Explicit, &[], &[], &[]);
+        for path in ["usr/lib/jvm/j/lib/server/libjvm.so", "usr/lib/jvm/j/lib/libzip.so", "usr/lib/jvm/j/other/libx.so"] {
+            i.files.push(crate::manifest::FileEntry { ty: crate::manifest::FileType::File, path: path.into(), mode: 0o755, owner: "0".into(), group: "0".into(), size: 0, data: "x".into() });
+        }
+        let missing = check_libs(r, &[i]).unwrap();
+        let missing: Vec<_> = missing.iter().map(|m| (m.file.as_str(), m.needed.as_str())).collect();
+        assert_eq!(missing, [("usr/lib/jvm/j/other/libx.so", "libjvm.so")]);
     }
 
     #[test]
